@@ -15,12 +15,22 @@
 
 extern crate alloc;
 
-pub mod cmdline;
+pub mod bls;
+pub mod config;
+pub mod diag;
+pub mod discover;
 pub mod entry;
+pub mod glob;
+pub mod guid;
 pub mod initrd;
+pub mod key;
 pub mod logring;
 pub mod menu;
+pub mod osrel;
+pub mod pe;
 pub mod text;
+pub mod toml;
+pub mod version;
 
 /// Catnip's version, shown in the UI and the log.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

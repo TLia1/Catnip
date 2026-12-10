@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+catnip-core.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 # fatfs 0.3.6, the latest release, writes `.`/`..` entries that fsck.fat and
 # strict firmware reject. Upstream master fixes that; move to 0.4 when it ships.

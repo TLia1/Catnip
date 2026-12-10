@@ -1,31 +1,45 @@
 //! Volumes and files: the ESP Catnip was loaded from, the other FAT volumes
-//! the firmware sees, bounded reads, and device paths for `LoadImage`.
+//! the firmware sees and what identifies them (role, PARTUUID, label),
+//! bounded reads, directory listings, and device paths for `LoadImage`.
 //!
-//! Every `SimpleFileSystem` is opened only for the duration of one call, so
-//! nothing of Catnip's holds a volume open when an image it starts wants it.
+//! Every protocol is opened only for the duration of one call, so nothing
+//! of Catnip's holds a volume open when an image it starts wants it.
 
 use alloc::boxed::Box;
-use alloc::string::String;
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
+use catnip_core::discover::{self, DirEntry, Role, Storage, VolumeInfo};
 use catnip_core::entry::{EfiPath, VolumeRef};
-use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams};
+use catnip_core::guid::{self, Guid};
+use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
+use uefi::proto::ProtocolPointer;
 use uefi::proto::device_path::build::{self, DevicePathBuilder};
+use uefi::proto::device_path::media::{HardDrive, PartitionSignature};
 use uefi::proto::device_path::{DevicePath, DeviceSubType, DeviceType};
 use uefi::proto::loaded_image::LoadedImage;
-use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
+use uefi::proto::media::file::{
+    Directory, File, FileAttribute, FileInfo, FileMode, FileSystemVolumeLabel, RegularFile,
+};
 use uefi::proto::media::fs::SimpleFileSystem;
+use uefi::proto::media::partition::PartitionInfo;
 use uefi::{CString16, Handle, Status};
+
+/// A directory with more entries than this is cut short: discovery looks
+/// at `/loader/entries`, `/EFI` and `/EFI/*`, which hold a few dozen.
+const MAX_DIR_ENTRIES: usize = 1024;
 
 /// Why a file could not be read.
 #[derive(Debug)]
 pub enum FileError {
-    /// No FAT volume holds the file (for [`VolumeRef::Auto`]).
-    NoVolume,
+    /// No FAT volume is the one named, or (for [`VolumeRef::Auto`]) holds the file.
+    NoVolume(VolumeRef),
     /// The path cannot be written in UCS-2.
     BadPath,
     NotAFile,
+    NotADirectory,
     TooLarge {
         size: u64,
         max: usize,
@@ -40,9 +54,8 @@ impl FileError {
     /// The closest EFI status, for the error dialog and the test events.
     pub fn status(&self) -> Status {
         match self {
-            Self::NoVolume => Status::NOT_FOUND,
+            Self::NoVolume(_) | Self::NotAFile | Self::NotADirectory => Status::NOT_FOUND,
             Self::BadPath => Status::INVALID_PARAMETER,
-            Self::NotAFile => Status::NOT_FOUND,
             Self::TooLarge { .. } => Status::BAD_BUFFER_SIZE,
             Self::OutOfMemory => Status::OUT_OF_RESOURCES,
             Self::ShortRead => Status::END_OF_FILE,
@@ -54,9 +67,12 @@ impl FileError {
 impl fmt::Display for FileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoVolume => f.write_str("not found on any FAT volume"),
+            Self::NoVolume(VolumeRef::Auto) => f.write_str("not found on any FAT volume"),
+            Self::NoVolume(VolumeRef::Esp) => f.write_str("cannot find the volume Catnip was loaded from"),
+            Self::NoVolume(other) => write!(f, "no FAT volume has {other}"),
             Self::BadPath => f.write_str("the path is not valid UCS-2"),
             Self::NotAFile => f.write_str("is a directory"),
+            Self::NotADirectory => f.write_str("is not a directory"),
             Self::TooLarge { size, max } => {
                 write!(f, "is {} MiB, over the {} MiB limit", size.div_ceil(1 << 20), max.div_ceil(1 << 20))
             }
@@ -91,12 +107,76 @@ fn fat_volumes() -> Vec<Handle> {
     handles
 }
 
+/// Every volume the firmware can read files from, with its role, PARTUUID
+/// and label, the ESP first.
+pub fn volumes() -> Vec<VolumeInfo<Handle>> {
+    let esp = esp();
+    let xbootldr = Guid::parse(guid::XBOOTLDR_TYPE);
+    fat_volumes()
+        .into_iter()
+        .map(|handle| {
+            let gpt = gpt_entry(handle);
+            let role = if Some(handle) == esp {
+                Role::Esp
+            } else if gpt.is_some_and(|(kind, _)| Some(kind) == xbootldr) {
+                Role::Xbootldr
+            } else {
+                Role::Other
+            };
+            let partuuid = gpt.map(|(_, unique)| unique).or_else(|| device_path_partuuid(handle));
+            VolumeInfo { handle, role, partuuid, label: label(handle) }
+        })
+        .collect()
+}
+
 /// The volume that holds `path`, following `volume`.
 pub fn resolve(volume: &VolumeRef, path: &EfiPath) -> Result<Handle, FileError> {
-    match volume {
-        VolumeRef::Esp => esp().ok_or(FileError::Firmware(Status::NOT_FOUND)),
-        VolumeRef::Auto => fat_volumes().into_iter().find(|&handle| exists(handle, path)).ok_or(FileError::NoVolume),
-    }
+    discover::find_volume(&volumes(), volume, |handle| exists(handle, path))
+        .ok_or_else(|| FileError::NoVolume(volume.clone()))
+}
+
+/// Opens `P` on `handle` for the caller's scope, without taking it from
+/// the drivers that use it.
+fn open_shared<P: ProtocolPointer + ?Sized>(handle: Handle) -> uefi::Result<ScopedProtocol<P>> {
+    let params = OpenProtocolParams { handle, agent: boot::image_handle(), controller: None };
+    // SAFETY: GetProtocol, like systemd-boot's HandleProtocol, leaves alone
+    // any driver that has the protocol open; an exclusive open would make
+    // the firmware disconnect it. Catnip uninstalls no protocol, and every
+    // caller drops the returned scope before it returns, so before any
+    // image Catnip starts could uninstall it.
+    unsafe { boot::open_protocol::<P>(params, OpenProtocolAttributes::GetProtocol) }
+}
+
+/// A firmware GUID in Catnip's own form. Both print the canonical text.
+fn guid(guid: uefi::Guid) -> Option<Guid> {
+    Guid::parse(&format!("{guid}"))
+}
+
+/// The partition's type and unique GUIDs, if the firmware has PartitionInfo
+/// for it and it is a GPT partition.
+fn gpt_entry(handle: Handle) -> Option<(Guid, Guid)> {
+    let info = open_shared::<PartitionInfo>(handle).ok()?;
+    let entry = info.gpt_partition_entry()?;
+    Some((guid(entry.partition_type_guid.0)?, guid(entry.unique_partition_guid)?))
+}
+
+/// The PARTUUID from the volume's device path, for firmware without
+/// PartitionInfo (it predates UEFI 2.7).
+fn device_path_partuuid(handle: Handle) -> Option<Guid> {
+    let path = open_shared::<DevicePath>(handle).ok()?;
+    path.node_iter().find_map(|node| match <&HardDrive>::try_from(node).ok()?.partition_signature() {
+        PartitionSignature::Guid(g) => guid(g),
+        _ => None,
+    })
+}
+
+/// The file system's label, trailing padding removed; `None` if empty.
+fn label(handle: Handle) -> Option<String> {
+    let mut fs = open_shared::<SimpleFileSystem>(handle).ok()?;
+    let mut root = fs.open_volume().ok()?;
+    let info = root.get_boxed_info::<FileSystemVolumeLabel>().ok()?;
+    let label = info.volume_label().to_string();
+    Some(label.trim_end().to_string()).filter(|l| !l.is_empty())
 }
 
 /// Whether `path` is a regular file on the volume.
@@ -132,6 +212,78 @@ pub fn read_into(volume: Handle, path: &EfiPath, max: usize, out: &mut Vec<u8>) 
     })
 }
 
+/// Up to `len` bytes of `path` from `offset`; fewer at the end of the file.
+pub fn read_at(volume: Handle, path: &EfiPath, offset: u64, len: usize) -> Result<Vec<u8>, FileError> {
+    with_file(volume, path, |file| {
+        let size = file.get_boxed_info::<FileInfo>()?.file_size();
+        let len = usize::try_from(size.saturating_sub(offset)).map_or(len, |left| left.min(len));
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| FileError::OutOfMemory)?;
+        out.resize(len, 0);
+        file.set_position(offset)?;
+        let mut done = 0;
+        while done < len {
+            match file.read(&mut out[done..])? {
+                0 => break,
+                n => done += n,
+            }
+        }
+        out.truncate(done);
+        Ok(out)
+    })
+}
+
+/// The names in a directory, without `.` and `..`.
+pub fn list_dir(volume: Handle, path: &EfiPath) -> Result<Vec<DirEntry>, FileError> {
+    let name = CString16::try_from(path.as_str()).map_err(|_| FileError::BadPath)?;
+    let mut fs = open_shared::<SimpleFileSystem>(volume)?;
+    let mut root = fs.open_volume()?;
+    let mut dir: Directory =
+        root.open(&name, FileMode::Read, FileAttribute::empty())?.into_directory().ok_or(FileError::NotADirectory)?;
+    let mut out = Vec::new();
+    while let Some(info) = dir.read_entry_boxed()? {
+        let name = info.file_name().to_string();
+        if name != "." && name != ".." {
+            out.push(DirEntry { name, is_dir: info.is_directory() });
+        }
+        if out.len() == MAX_DIR_ENTRIES {
+            log::warn!("{path} has over {MAX_DIR_ENTRIES} entries; ignoring the rest");
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The volumes as discovery sees them.
+pub struct Volumes;
+
+impl Storage for Volumes {
+    type Volume = Handle;
+    type Error = FileError;
+
+    fn volumes(&self) -> Vec<VolumeInfo<Handle>> {
+        volumes()
+    }
+
+    fn read(&self, volume: Handle, path: &EfiPath, max: usize) -> Result<Vec<u8>, FileError> {
+        let mut out = Vec::new();
+        read_into(volume, path, max, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_at(&self, volume: Handle, path: &EfiPath, offset: u64, len: usize) -> Result<Vec<u8>, FileError> {
+        read_at(volume, path, offset, len)
+    }
+
+    fn list_dir(&self, volume: Handle, path: &EfiPath) -> Result<Vec<DirEntry>, FileError> {
+        list_dir(volume, path)
+    }
+
+    fn exists(&self, volume: Handle, path: &EfiPath) -> bool {
+        exists(volume, path)
+    }
+}
+
 /// Reads a small text file whole, replacing invalid UTF-8.
 pub fn read_text(volume: Handle, path: &EfiPath, max: usize) -> Result<String, FileError> {
     let mut bytes = Vec::new();
@@ -146,12 +298,7 @@ fn with_file<T>(
     f: impl FnOnce(&mut RegularFile) -> Result<T, FileError>,
 ) -> Result<T, FileError> {
     let name = CString16::try_from(path.as_str()).map_err(|_| FileError::BadPath)?;
-    let params = OpenProtocolParams { handle: volume, agent: boot::image_handle(), controller: None };
-    // SAFETY: GetProtocol, like systemd-boot's HandleProtocol, leaves alone
-    // any driver that has the file system open; an exclusive open would make
-    // the firmware disconnect it. Catnip uninstalls no file system, and the
-    // protocol is dropped before this function returns.
-    let mut fs = unsafe { boot::open_protocol::<SimpleFileSystem>(params, OpenProtocolAttributes::GetProtocol) }?;
+    let mut fs = open_shared::<SimpleFileSystem>(volume)?;
     let mut root = fs.open_volume()?;
     let mut file =
         root.open(&name, FileMode::Read, FileAttribute::empty())?.into_regular_file().ok_or(FileError::NotAFile)?;
@@ -164,11 +311,8 @@ fn with_file<T>(
 /// kernel's EFI stub both use.
 pub fn file_device_path(volume: Handle, path: &EfiPath) -> Result<Box<DevicePath>, FileError> {
     let name = CString16::try_from(path.as_str()).map_err(|_| FileError::BadPath)?;
-    let params = OpenProtocolParams { handle: volume, agent: boot::image_handle(), controller: None };
-    // SAFETY: GetProtocol, unlike an exclusive open, never disconnects the
-    // drivers that use this handle's device path. Catnip installs no driver
-    // that could uninstall it, and the path is copied before the scope ends.
-    let volume_path = unsafe { boot::open_protocol::<DevicePath>(params, OpenProtocolAttributes::GetProtocol) }?;
+    // The path is copied before the scope ends.
+    let volume_path = open_shared::<DevicePath>(volume)?;
     let mut buf = Vec::new();
     let mut builder = DevicePathBuilder::with_vec(&mut buf);
     for node in volume_path.node_iter() {

@@ -300,8 +300,8 @@ pub enum EntryKind {
 | Manual entries | `[[entry]]` in `catnip.toml` | Any kind | Its `id` key |
 | BLS Type #1 | `/loader/entries/*.conf` on ESP and XBOOTLDR | `Linux` | File name without `.conf` and boot-counting suffix |
 | UKIs (BLS Type #2) | `/EFI/Linux/*.efi` | `Uki`; title and icon read from the `.osrel` section, version from `.uname` | File name |
-| Windows | `/EFI/Microsoft/Boot/bootmgfw.efi` on every FAT volume | `Efi` with the `windows` icon | `auto-windows` |
-| Other EFI loaders | `/EFI/*/*.efi`, skipping Catnip itself and `/EFI/BOOT` | `Efi` | `auto-efi-<path hash>` |
+| Windows | `/EFI/Microsoft/Boot/bootmgfw.efi` on every FAT volume | `Efi` with the `windows` icon | `auto-windows`; on a second volume `auto-windows-<first 8 hex digits of its PARTUUID>` |
+| Other EFI loaders | `/EFI/*/*.efi`, skipping Catnip itself, `/EFI/BOOT`, `/EFI/Linux`, `/EFI/Microsoft`, shim's helpers, and GRUB next to a shim | `Efi`, titled after the directory (`ubuntu` → Ubuntu) | `auto-efi-<dir>-<file stem>` in lower case, such as `auto-efi-tools-shellx64`; a copy on another volume adds `-<PARTUUID prefix>` |
 | Snapshots | `/EFI/catnip/snapshots.toml` | Children of their parent entry | `snap-<group>-<number>` |
 | Built-ins | — | `FirmwareSetup` (only if the firmware supports it), `Reboot`, `Shutdown` | `fw-setup`, `reboot`, `shutdown` |
 
@@ -323,7 +323,7 @@ Icon lookup stops at the first hit: the entry's `icon` key → the theme's `icon
 
 UEFI firmware can only read FAT, so kernels must sit on the ESP or an XBOOTLDR partition. That is the BLS model and the default on Arch when the ESP is mounted at `/boot`.
 
-- Catnip lists volumes with `LocateHandleBuffer(SimpleFileSystem)` and reads each handle's device path. The HardDrive node carries the GPT partition GUID, which resolves `volume = "PARTUUID=…"`.
+- Catnip lists volumes with `LocateHandleBuffer(SimpleFileSystem)`. `EFI_PARTITION_INFO_PROTOCOL` gives each partition's type GUID, which marks XBOOTLDR, and its unique GUID, which resolves `volume = "PARTUUID=…"`; on firmware older than UEFI 2.7 the HardDrive node of the device path supplies the PARTUUID.
 - `LABEL=` resolves through the FAT volume label (`EFI_FILE_SYSTEM_VOLUME_LABEL`).
 - For kernels on ext4 or btrfs, Catnip can load EFI filesystem drivers from `/EFI/catnip/drivers/` at startup (for example the efifs project). It calls `LoadImage`, `StartImage`, then `ConnectController` so new `SimpleFileSystem` handles appear. This is an advanced, opt-in feature.
 - BLS paths use `/`; UEFI file paths use `\`. One function, `EfiPath::from_bls`, converts them, and nothing else touches separators.

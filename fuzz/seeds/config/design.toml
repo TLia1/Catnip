@@ -1,0 +1,55 @@
+# /EFI/catnip/catnip.toml
+version = 1                    # config format version, for future migrations
+
+[boot]
+timeout = 5                    # seconds; 0 = boot default at once; -1 = wait forever
+default = "@saved"             # an entry id, "@saved" (last booted) or "@first"
+menu = "visible"               # visible | hidden (shown only when a key is pressed)
+
+[display]
+theme = "midnight"
+resolution = "native"          # native | keep | "1920x1080"
+scale = "auto"                 # auto | 1 | 1.5 | 2
+
+[theme_overrides]              # merged over the theme: recolour without copying it
+palette.accent = "#89b4fa"
+
+[editor]
+mode = "enabled"               # enabled | disabled | password
+presets = ["nomodeset", "systemd.unit=rescue.target", "systemd.unit=emergency.target"]
+
+[discovery]
+bls = true
+uki = true
+windows = true
+efi_apps = true                # other loaders found under /EFI/*/
+firmware_setup = true
+snapshots = true
+hide = ["auto-efi-*shell*"]    # glob on entry ids
+
+[keys]
+edit = ["e"]
+snapshots = ["s", "Tab"]
+set_default = ["d"]
+
+[[entry]]
+id = "arch"
+title = "Arch Linux"
+icon = "arch"
+volume = "esp"                 # esp | "PARTUUID=…" | "LABEL=…"
+kernel = "/vmlinuz-linux"
+initrd = ["/intel-ucode.img", "/initramfs-linux.img"]
+options = "root=PARTUUID=… rw rootflags=subvol=@ quiet"
+snapshots = "root"             # attach the snapshot group "root" from the manifest
+
+[[entry]]
+id = "arch-fallback"
+parent = "arch"                # shown as a sub-entry, inherits every unset field
+title = "Fallback initramfs"
+initrd = ["/intel-ucode.img", "/initramfs-linux-fallback.img"]
+
+[[entry]]
+id = "windows"
+title = "Windows 11"
+efi = "/EFI/Microsoft/Boot/bootmgfw.efi"
+volume = "auto"                # search every FAT volume

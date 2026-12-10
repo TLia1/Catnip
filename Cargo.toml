@@ -8,6 +8,8 @@ members = [
     "crates/catnip-preview",
     "xtask",
 ]
+# Its own workspace, built with nightly by `cargo xtask fuzz`.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

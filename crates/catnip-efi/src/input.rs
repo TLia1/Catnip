@@ -105,6 +105,23 @@ impl Events {
     }
 }
 
+/// Whether a key is pressed within `ms` milliseconds (or was pressed
+/// before Catnip started). The key itself is consumed.
+pub fn key_within(ms: u32) -> bool {
+    // Stall rather than the clock: it works even when the clock could not
+    // be calibrated.
+    const STEP_MS: u32 = 10;
+    for step in 0..=ms.div_ceil(STEP_MS) {
+        if let Ok(Some(_)) = system::with_stdin(|input| input.read_key()) {
+            return true;
+        }
+        if step < ms.div_ceil(STEP_MS) {
+            boot::stall(Duration::from_millis(STEP_MS.into()));
+        }
+    }
+    false
+}
+
 fn new_tick() -> uefi::Result<uefi::Event> {
     // SAFETY: a plain TIMER event with no notification function, so no
     // callback can run after Catnip hands over to an OS.

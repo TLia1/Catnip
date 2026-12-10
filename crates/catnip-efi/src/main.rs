@@ -1,10 +1,12 @@
 //! `catnipx64.efi`: the only crate that talks to the firmware.
 //!
-//! M1 boots things: a text menu of hard-coded entries (the Arch kernels on
-//! the ESP, Windows Boot Manager, firmware setup, reboot, shutdown), a
-//! countdown to the default, and the boot paths: Linux through its EFI stub
-//! with a command line and LoadFile2 initrds, and chainloading any other EFI
-//! application. A failed boot shows an error dialog and returns to the menu.
+//! It reads `\EFI\catnip\catnip.toml` (built-in defaults and a banner if it
+//! is missing or broken), discovers what there is to boot through
+//! [`catnip_core::discover`], and shows the text menu with its countdown, or,
+//! with a hidden menu, boots the default unless a key is pressed in time.
+//! The boot paths: Linux through its EFI stub with a command line and
+//! LoadFile2 initrds, UKIs and any other EFI application by chainloading. A
+//! failed boot shows an error dialog and returns to the menu.
 //!
 //! On the host this crate compiles to a stub, so workspace-wide `cargo test`
 //! and `cargo clippy` keep working. Build the real thing with
@@ -19,8 +21,6 @@ extern crate alloc;
 mod boot;
 #[cfg(target_os = "uefi")]
 mod clock;
-#[cfg(target_os = "uefi")]
-mod entries;
 #[cfg(target_os = "uefi")]
 mod initrd;
 #[cfg(target_os = "uefi")]
@@ -50,20 +50,23 @@ mod app {
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use catnip_core::menu::{self, Menu, Update};
+    use catnip_core::config::{self, Loaded};
+    use catnip_core::diag::Problem;
+    use catnip_core::discover::{self, Context};
+    use catnip_core::entry::EfiPath;
+    use catnip_core::menu::{self, Menu, Redraw, Start, Update};
     use log::{info, warn};
-    use uefi::boot;
     use uefi::proto::loaded_image::LoadedImage;
     use uefi::runtime::{self, VariableVendor};
-    use uefi::{Status, cstr16, system};
+    use uefi::{Handle, Status, boot, cstr16, system};
 
-    use crate::input::{Event, Events, TICK};
+    use crate::input::{self, Event, Events, TICK};
     use crate::tui::Tui;
-    use crate::{boot as boot_paths, clock, entries, logger, volume};
+    use crate::volume::{self, FileError};
+    use crate::{boot as boot_paths, clock, logger};
 
-    /// How long the menu waits before booting the default entry. M2 makes
-    /// it `boot.timeout` in `catnip.toml`.
-    const TIMEOUT_MS: u64 = 5_000;
+    /// Where M1 read the kernel command line from; `catnip.toml` replaced it.
+    const OLD_CMDLINE: &str = "/EFI/catnip/cmdline";
 
     #[uefi::entry]
     fn efi_main() -> Status {
@@ -75,7 +78,7 @@ mod app {
         boot_paths::disarm_watchdog();
 
         let image = own_image();
-        info!("loaded from {}", image.path);
+        info!("loaded from {}", image.path.as_ref().map_or("?", EfiPath::as_str));
         if let Some(options) = &image.options {
             info!("load options: {options}");
         }
@@ -86,28 +89,100 @@ mod app {
             system::uefi_revision()
         );
         info!("secure boot: {}", secure_boot_state());
-        info!("serial log: {}", if logger::has_serial() { "on" } else { "no serial port found" });
         info!("clock: {} ticks/us", clock::ticks_per_us());
 
-        let entries = entries::discover();
-        let default = menu::default_entry(&entries);
-        let mut menu = Menu::new(entries, default, Some(TIMEOUT_MS));
+        let esp = volume::esp();
+        let Loaded { config, mut problems, safe_mode } = load_config(esp);
+        logger::configure(config.debug.serial, config.debug.test_events);
+        info!(
+            "serial log: {}",
+            match (logger::has_serial(), config.debug.serial) {
+                (false, _) => "no serial port found",
+                (true, true) => "on",
+                (true, false) => "off (debug.serial)",
+            }
+        );
+        if safe_mode {
+            warn!("safe mode: {} has errors, so the built-in defaults are in use", config::FILE);
+        }
+        problems.extend(old_cmdline_file(esp));
+
+        let context = Context {
+            config: &config,
+            firmware_setup: boot_paths::firmware_setup_supported(),
+            own_path: image.path.as_ref(),
+        };
+        let found = discover::discover(&volume::Volumes, &context);
+        problems.extend(found.problems);
+        let chosen = discover::choose_default(&found.entries, &config.boot.default, None);
+        if let Some(warning) = chosen.warning {
+            problems.push(Problem::warning(config::FILE, config.boot.default_pos, warning));
+        }
+        for entry in &found.entries {
+            info!("entry {}: {}", entry.id, entry.title);
+        }
+        for problem in &problems {
+            warn!("{problem}");
+            logger::test_event(&format!("problem {}", problem_event(problem)));
+        }
+
+        let start =
+            menu::start(config.boot.menu, config.boot.timeout, config.boot.hidden_grace_ms, chosen.index.is_some());
+        let state = if safe_mode {
+            "safe-mode"
+        } else if problems.is_empty() {
+            "ok"
+        } else {
+            "problems"
+        };
+        let options = menu::Options {
+            default: chosen.index,
+            timeout_ms: config.boot.timeout.as_ms(),
+            bindings: config.keys.clone(),
+            problems,
+            safe_mode,
+        };
+        let mut menu = Menu::new(found.entries, options);
         let ids: Vec<&str> = menu.entries().iter().map(|e| e.id.as_str()).collect();
         let default_id = menu.default_entry().map_or("none", |e| e.id.as_str());
-        logger::test_event(&format!("ready image={} entries={} default={default_id}", image.path, ids.join(",")));
+        // The load options go last: they may hold spaces.
+        logger::test_event(&format!(
+            "ready image={} config={state} entries={} default={default_id} options={}",
+            image.path.as_ref().map_or("?", EfiPath::as_str),
+            ids.join(","),
+            image.options.as_deref().unwrap_or_default()
+        ));
 
-        let mut tui = Tui::new();
+        // A hidden menu, or a timeout of zero, boots the default without
+        // drawing anything unless a key comes during the grace period.
+        let mut pending = match start {
+            Start::Menu => None,
+            Start::Grace { ms } => {
+                if input::key_within(ms) {
+                    info!("key pressed within {ms} ms: showing the menu");
+                    menu.stop_countdown();
+                    None
+                } else {
+                    chosen.index
+                }
+            }
+        };
         let mut events = Events::new();
-        tui.draw(&mut menu, menu::Redraw { all: true, ..Default::default() });
-        info!("menu drawn at {} us", clock::now_us());
-
+        let mut tui = None;
         loop {
-            let update = match events.wait() {
-                Event::Key(key) => menu.on_key(key),
-                Event::Tick => menu.on_tick(TICK.as_millis() as u64),
+            let index = match pending.take() {
+                Some(index) => index,
+                None => {
+                    let tui = shown(&mut tui, &mut menu);
+                    let update = match events.wait() {
+                        Event::Key(key) => menu.on_key(key),
+                        Event::Tick => menu.on_tick(TICK.as_millis() as u64),
+                    };
+                    apply(tui, &mut menu, update);
+                    let Some(index) = update.boot else { continue };
+                    index
+                }
             };
-            apply(&mut tui, &mut menu, update);
-            let Some(index) = update.boot else { continue };
 
             let entry = menu.entries()[index].clone();
             info!("booting {} ({})", entry.id, entry.title);
@@ -118,8 +193,19 @@ mod app {
             warn!("booting {} failed: {} ({})", entry.id, failure.summary, failure.status);
             logger::test_event(&format!("boot-failed id={} status={}", entry.id, failure.status));
             let update = menu.boot_failed(failure.report(&entry));
-            apply(&mut tui, &mut menu, update);
+            let tui = shown(&mut tui, &mut menu);
+            apply(tui, &mut menu, update);
         }
+    }
+
+    /// The text UI, set up and drawn whole the first time it is needed.
+    fn shown<'a>(tui: &'a mut Option<Tui>, menu: &mut Menu) -> &'a mut Tui {
+        tui.get_or_insert_with(|| {
+            let mut tui = Tui::new();
+            tui.draw(menu, Redraw { all: true, ..Redraw::default() });
+            info!("menu drawn at {} us", clock::now_us());
+            tui
+        })
     }
 
     fn apply(tui: &mut Tui, menu: &mut Menu, update: Update) {
@@ -131,17 +217,64 @@ mod app {
         }
     }
 
-    /// Where Catnip was loaded from and what it was passed, for the log.
+    /// `catnip.toml` from the ESP. Missing, it is the built-in defaults;
+    /// unreadable or invalid, safe mode with a problem saying why.
+    fn load_config(esp: Option<Handle>) -> Loaded {
+        let path = EfiPath::from_bls(config::PATH);
+        let Some(esp) = esp else {
+            warn!("cannot find the volume Catnip was loaded from; using the built-in defaults");
+            return config::load("");
+        };
+        match volume::read_text(esp, &path, config::MAX_SIZE) {
+            Ok(text) => {
+                info!("configuration: {path}");
+                config::load(&text)
+            }
+            Err(FileError::Firmware(Status::NOT_FOUND)) => {
+                info!("no {path}; using the built-in defaults");
+                config::load("")
+            }
+            Err(e) => {
+                let mut loaded = config::load("");
+                loaded.safe_mode = true;
+                loaded.problems.push(Problem::error(config::FILE, None, format!("cannot be read: {e}")));
+                loaded
+            }
+        }
+    }
+
+    /// A warning for M1's command-line file, which nothing reads any more.
+    fn old_cmdline_file(esp: Option<Handle>) -> Option<Problem> {
+        let path = EfiPath::from_bls(OLD_CMDLINE);
+        esp.filter(|&esp| volume::exists(esp, &path)).map(|_| {
+            Problem::warning(
+                OLD_CMDLINE,
+                None,
+                "is no longer read: put the kernel command line in catnip.toml, as `options` of an [[entry]]",
+            )
+        })
+    }
+
+    /// `warning catnip.toml:3:9 unknown key …`, one token per field, for tests.
+    fn problem_event(problem: &Problem) -> String {
+        let severity = match problem.severity {
+            catnip_core::diag::Severity::Error => "error",
+            catnip_core::diag::Severity::Warning => "warning",
+        };
+        format!("{severity} {problem}")
+    }
+
+    /// Where Catnip was loaded from and what it was passed.
     struct OwnImage {
-        path: String,
+        path: Option<EfiPath>,
         options: Option<String>,
     }
 
     fn own_image() -> OwnImage {
         let Ok(image) = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()) else {
-            return OwnImage { path: "?".into(), options: None };
+            return OwnImage { path: None, options: None };
         };
-        let path = image.file_path().and_then(volume::file_path_text).unwrap_or_else(|| "?".into());
+        let path = image.file_path().and_then(volume::file_path_text).map(|text| EfiPath::from_bls(&text));
         let options = image.load_options_as_cstr16().ok().map(|s| format!("{s}")).filter(|s| !s.trim().is_empty());
         OwnImage { path, options }
     }

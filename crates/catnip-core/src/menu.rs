@@ -5,38 +5,19 @@
 //! It never draws and never touches the firmware, so all of its behaviour is
 //! tested on the host.
 //!
-//! M1 has three views: the menu, the log viewer and the error dialog shown
-//! when a boot fails. The editor, the snapshot list and the other states
-//! from the design arrive with their milestones.
+//! The views so far: the menu, the log, the list of problems found in the
+//! configuration and entries, and the error dialog shown when a boot fails.
+//! The editor, the snapshot list and the other states from the design
+//! arrive with their milestones.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::config::{MenuMode, Timeout};
+use crate::diag::{self, Problem, Severity};
 use crate::entry::Entry;
-
-/// A key press, after the firmware layer has mapped `SimpleTextInput` keys
-/// and scan codes onto one set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
-    Up,
-    Down,
-    Left,
-    Right,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    Enter,
-    Escape,
-    Tab,
-    Backspace,
-    Delete,
-    Char(char),
-    /// F1 to F12.
-    Function(u8),
-    /// A key Catnip has no use for (Insert, Pause, multimedia keys…).
-    Other,
-}
+pub use crate::key::Key;
+use crate::key::{Action, Bindings};
 
 /// What the error dialog says. The firmware layer fills it in when a boot
 /// fails, with the EFI status and the path.
@@ -51,6 +32,7 @@ pub struct ErrorReport {
 pub enum View {
     Menu,
     Log,
+    Problems,
     Error(ErrorReport),
 }
 
@@ -74,6 +56,20 @@ pub struct Update {
     pub boot: Option<usize>,
 }
 
+/// How the menu starts.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// The entry selected first, and booted when the countdown ends.
+    pub default: Option<usize>,
+    /// The countdown; `None` waits for the user.
+    pub timeout_ms: Option<u64>,
+    pub bindings: Bindings,
+    /// Problems with the configuration and entries, shown as a banner and a list.
+    pub problems: Vec<Problem>,
+    /// `catnip.toml` did not parse and built-in defaults are in use.
+    pub safe_mode: bool,
+}
+
 /// The menu: the entries, the selection, the countdown and the open view.
 #[derive(Debug)]
 pub struct Menu {
@@ -83,31 +79,71 @@ pub struct Menu {
     /// Milliseconds left before the default boots; `None` once stopped.
     countdown_ms: Option<u64>,
     view: View,
-    log: LogScroll,
+    bindings: Bindings,
+    problems: Vec<Problem>,
+    safe_mode: bool,
+    /// Lines up from the newest one.
+    log: Scroll,
+    /// Lines down from the first one.
+    problem_scroll: Scroll,
 }
 
-/// Where the log viewer is, in lines up from the newest one.
+/// How far a scrolling view is from its starting end.
 #[derive(Debug, Default)]
-struct LogScroll {
+struct Scroll {
     offset: usize,
     max: usize,
     page: usize,
 }
 
+impl Scroll {
+    fn set_geometry(&mut self, lines: usize, page: usize) {
+        self.page = page.max(1);
+        self.max = lines.saturating_sub(page);
+        self.offset = self.offset.min(self.max);
+    }
+
+    /// Moves by a key, `forward` being the direction away from the start.
+    /// Returns whether the offset changed, or `None` if the key does not scroll.
+    fn on_key(&mut self, key: Key, forward_is_up: bool) -> Option<bool> {
+        let (forward, back) = if forward_is_up { (Key::Up, Key::Down) } else { (Key::Down, Key::Up) };
+        let (page_forward, page_back) =
+            if forward_is_up { (Key::PageUp, Key::PageDown) } else { (Key::PageDown, Key::PageUp) };
+        let (far, near) = if forward_is_up { (Key::Home, Key::End) } else { (Key::End, Key::Home) };
+        let offset = match key {
+            k if k == forward => self.offset.saturating_add(1),
+            k if k == back => self.offset.saturating_sub(1),
+            k if k == page_forward => self.offset.saturating_add(self.page),
+            k if k == page_back => self.offset.saturating_sub(self.page),
+            k if k == far => self.max,
+            k if k == near => 0,
+            _ => return None,
+        }
+        .min(self.max);
+        let changed = offset != self.offset;
+        self.offset = offset;
+        Some(changed)
+    }
+}
+
 impl Menu {
-    /// A menu with `default` selected. With a default and a timeout, a
-    /// countdown runs and boots the default when it reaches zero; a timeout
-    /// of zero boots it on the first tick.
+    /// A menu with `options.default` selected. With a default and a
+    /// timeout, a countdown runs and boots the default when it reaches zero;
+    /// a timeout of zero boots it on the first tick.
     #[must_use]
-    pub fn new(entries: Vec<Entry>, default: Option<usize>, timeout_ms: Option<u64>) -> Self {
-        let default = default.filter(|&index| index < entries.len());
+    pub fn new(entries: Vec<Entry>, options: Options) -> Self {
+        let default = options.default.filter(|&index| index < entries.len());
         Self {
             selected: default.unwrap_or(0),
-            countdown_ms: default.and(timeout_ms),
+            countdown_ms: default.and(options.timeout_ms),
             default,
             entries,
             view: View::Menu,
-            log: LogScroll::default(),
+            bindings: options.bindings,
+            problems: options.problems,
+            safe_mode: options.safe_mode,
+            log: Scroll::default(),
+            problem_scroll: Scroll::default(),
         }
     }
 
@@ -136,6 +172,22 @@ impl Menu {
         &self.view
     }
 
+    #[must_use]
+    pub fn bindings(&self) -> &Bindings {
+        &self.bindings
+    }
+
+    #[must_use]
+    pub fn problems(&self) -> &[Problem] {
+        &self.problems
+    }
+
+    /// The one-line summary of the problems shown over the entries.
+    #[must_use]
+    pub fn banner(&self) -> Option<(Severity, String)> {
+        diag::banner(&self.problems, self.safe_mode)
+    }
+
     /// Whole seconds left on the countdown, rounded up, or `None` once it
     /// has stopped.
     #[must_use]
@@ -152,9 +204,18 @@ impl Menu {
     /// Tells the log viewer how many lines there are and how many fit on
     /// screen, so that scrolling stops at the oldest line.
     pub fn set_log_geometry(&mut self, lines: usize, page: usize) {
-        self.log.page = page.max(1);
-        self.log.max = lines.saturating_sub(page);
-        self.log.offset = self.log.offset.min(self.log.max);
+        self.log.set_geometry(lines, page);
+    }
+
+    /// Lines the problem list is scrolled down from its first line.
+    #[must_use]
+    pub fn problems_offset(&self) -> usize {
+        self.problem_scroll.offset
+    }
+
+    /// As [`Self::set_log_geometry`], for the problem list.
+    pub fn set_problems_geometry(&mut self, lines: usize, page: usize) {
+        self.problem_scroll.set_geometry(lines, page);
     }
 
     /// Advances the countdown by `elapsed_ms` of timer ticks.
@@ -185,14 +246,30 @@ impl Menu {
         }
         match self.view {
             View::Menu => self.menu_key(key, &mut update),
-            View::Log => self.log_key(key, &mut update),
-            View::Error(_) => {
-                // Any key dismisses the dialog.
-                self.view = View::Menu;
-                update.redraw.all = true;
+            View::Log => {
+                if self.closes(key, Action::Log) {
+                    self.open(View::Menu, &mut update);
+                } else if self.log.on_key(key, true) == Some(true) {
+                    update.redraw.all = true;
+                }
             }
+            View::Problems => {
+                if self.closes(key, Action::Problems) {
+                    self.open(View::Menu, &mut update);
+                } else if self.problem_scroll.on_key(key, false) == Some(true) {
+                    update.redraw.all = true;
+                }
+            }
+            // Any key dismisses the dialog.
+            View::Error(_) => self.open(View::Menu, &mut update),
         }
         update
+    }
+
+    /// Stops the countdown, as a key pressed during a hidden menu's grace
+    /// period does: the menu then waits for the user.
+    pub fn stop_countdown(&mut self) {
+        self.countdown_ms = None;
     }
 
     /// Shows the error dialog for a boot that returned instead of starting
@@ -210,38 +287,37 @@ impl Menu {
             Key::Down => self.select((self.selected + 1).min(last), update),
             Key::Home | Key::PageUp => self.select(0, update),
             Key::End | Key::PageDown => self.select(last, update),
-            Key::Enter if !self.entries.is_empty() => update.boot = Some(self.selected),
-            Key::Char('l' | 'L') | Key::Function(12) => {
-                self.view = View::Log;
-                self.log.offset = 0;
-                update.redraw.all = true;
-            }
             // Esc on the main menu only stops the countdown, done above.
-            _ => {}
+            Key::Escape => {}
+            _ => match self.bindings.action(key) {
+                Some(Action::Boot) if !self.entries.is_empty() => update.boot = Some(self.selected),
+                Some(Action::Log) => {
+                    self.log.offset = 0;
+                    self.open(View::Log, update);
+                }
+                Some(Action::Problems) if !self.problems.is_empty() => {
+                    self.problem_scroll.offset = 0;
+                    self.open(View::Problems, update);
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(index) = self.entries.iter().position(|e| e.hotkey.is_some_and(|k| k.matches(key))) {
+                        self.select(index, update);
+                        update.boot = Some(index);
+                    }
+                }
+            },
         }
     }
 
-    fn log_key(&mut self, key: Key, update: &mut Update) {
-        let log = &mut self.log;
-        let offset = match key {
-            Key::Up => log.offset.saturating_add(1),
-            Key::Down => log.offset.saturating_sub(1),
-            Key::PageUp => log.offset.saturating_add(log.page),
-            Key::PageDown => log.offset.saturating_sub(log.page),
-            Key::Home => log.max,
-            Key::End => 0,
-            Key::Escape | Key::Enter | Key::Char('l' | 'L' | 'q' | 'Q') | Key::Function(12) => {
-                self.view = View::Menu;
-                update.redraw.all = true;
-                return;
-            }
-            _ => return,
-        }
-        .min(log.max);
-        if offset != log.offset {
-            log.offset = offset;
-            update.redraw.all = true;
-        }
+    /// Whether `key` leaves a full-screen view opened by `action`.
+    fn closes(&self, key: Key, action: Action) -> bool {
+        matches!(key, Key::Escape | Key::Enter | Key::Char('q' | 'Q')) || self.bindings.action(key) == Some(action)
+    }
+
+    fn open(&mut self, view: View, update: &mut Update) {
+        self.view = view;
+        update.redraw.all = true;
     }
 
     fn select(&mut self, index: usize, update: &mut Update) {
@@ -253,12 +329,28 @@ impl Menu {
     }
 }
 
-/// The entry Catnip boots when nobody chooses: for now the first one that is
-/// not a built-in tool. M2 adds `boot.default`, M7 the Boot Loader Interface
-/// variables (DESIGN.md, Default entry resolution).
+/// How Catnip starts, before anything is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// Draw the menu (with its countdown, if any).
+    Menu,
+    /// Wait this long for a key: with one, draw the menu without a
+    /// countdown; with none, boot the default without drawing anything.
+    Grace { ms: u32 },
+}
+
+/// A hidden menu, or a timeout of zero, boots the default at once unless a
+/// key is pressed during the grace period (DESIGN.md, Timeout and hidden
+/// menu). Without a default there is nothing to boot, so the menu shows.
 #[must_use]
-pub fn default_entry(entries: &[Entry]) -> Option<usize> {
-    entries.iter().position(|entry| !entry.is_tool())
+pub fn start(menu: MenuMode, timeout: Timeout, grace_ms: u32, has_default: bool) -> Start {
+    if !has_default {
+        return Start::Menu;
+    }
+    match (menu, timeout) {
+        (MenuMode::Hidden, _) | (MenuMode::Visible, Timeout::Secs(0)) => Start::Grace { ms: grace_ms },
+        _ => Start::Menu,
+    }
 }
 
 /// The rows of the text-mode list: one per entry, plus an empty row between
@@ -295,25 +387,30 @@ pub fn scroll_top(top: usize, row: usize, height: usize, total: usize) -> usize 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entry::{EfiPath, EntryKind, VolumeRef};
+    use crate::diag::Pos;
+    use crate::entry::{EfiPath, EntryKind, Origin, VolumeRef};
     use alloc::string::ToString;
     use alloc::vec;
 
     fn os(id: &str) -> Entry {
         let kind = EntryKind::Efi { volume: VolumeRef::Esp, path: EfiPath::from_bls("/x.efi"), args: None };
-        Entry { id: id.into(), title: id.to_string(), kind }
+        Entry::new(id, id, kind, Origin::Config)
     }
 
     fn tool(id: &str, kind: EntryKind) -> Entry {
-        Entry { id: id.into(), title: id.to_string(), kind }
+        Entry::new(id, id, kind, Origin::Builtin)
     }
 
     fn sample() -> Vec<Entry> {
         vec![os("arch"), os("windows"), tool("reboot", EntryKind::Reboot), tool("shutdown", EntryKind::Shutdown)]
     }
 
+    fn with(default: Option<usize>, timeout_ms: Option<u64>) -> Options {
+        Options { default, timeout_ms, ..Options::default() }
+    }
+
     fn menu() -> Menu {
-        Menu::new(sample(), Some(0), Some(5000))
+        Menu::new(sample(), with(Some(0), Some(5000)))
     }
 
     #[test]
@@ -342,7 +439,7 @@ mod tests {
 
     #[test]
     fn zero_timeout_boots_on_the_first_tick() {
-        let mut menu = Menu::new(sample(), Some(1), Some(0));
+        let mut menu = Menu::new(sample(), with(Some(1), Some(0)));
         assert_eq!(menu.on_tick(100).boot, Some(1));
     }
 
@@ -369,10 +466,10 @@ mod tests {
 
     #[test]
     fn no_default_means_no_countdown() {
-        let menu = Menu::new(sample(), None, Some(5000));
+        let menu = Menu::new(sample(), with(None, Some(5000)));
         assert_eq!(menu.countdown_secs(), None);
         assert_eq!(menu.selected(), 0);
-        let menu = Menu::new(sample(), Some(99), Some(5000));
+        let menu = Menu::new(sample(), with(Some(99), Some(5000)));
         assert_eq!(menu.countdown_secs(), None);
     }
 
@@ -395,8 +492,34 @@ mod tests {
     }
 
     #[test]
+    fn rebound_keys() {
+        let mut bindings = Bindings::default();
+        bindings.set(Action::Boot, vec![Key::Char(' ')]);
+        bindings.set(Action::Log, vec![Key::Function(2)]);
+        let mut menu = Menu::new(sample(), Options { bindings, ..with(Some(0), None) });
+        assert_eq!(menu.on_key(Key::Enter).boot, None);
+        assert_eq!(menu.on_key(Key::Char('l')), Update::default());
+        assert_eq!(menu.on_key(Key::Char(' ')).boot, Some(0));
+        menu.on_key(Key::Function(2));
+        assert_eq!(menu.view(), &View::Log);
+        menu.on_key(Key::Function(2));
+        assert_eq!(menu.view(), &View::Menu);
+    }
+
+    #[test]
+    fn hotkeys_select_and_boot() {
+        let mut entries = sample();
+        entries[1].hotkey = Some(Key::Char('w'));
+        let mut menu = Menu::new(entries, with(Some(0), None));
+        let update = menu.on_key(Key::Char('W'));
+        assert_eq!(update.boot, Some(1));
+        assert_eq!(update.redraw.selection, Some((0, 1)));
+        assert_eq!(menu.on_key(Key::Char('z')), Update::default());
+    }
+
+    #[test]
     fn empty_menu_never_boots() {
-        let mut menu = Menu::new(Vec::new(), default_entry(&[]), Some(1000));
+        let mut menu = Menu::new(Vec::new(), with(None, Some(1000)));
         assert_eq!(menu.countdown_secs(), None);
         for key in [Key::Enter, Key::Down, Key::Up, Key::End] {
             assert_eq!(menu.on_key(key).boot, None);
@@ -454,11 +577,45 @@ mod tests {
     }
 
     #[test]
-    fn default_skips_tools() {
-        assert_eq!(default_entry(&sample()), Some(0));
-        let tools = [tool("reboot", EntryKind::Reboot), os("arch")];
-        assert_eq!(default_entry(&tools), Some(1));
-        assert_eq!(default_entry(&[tool("reboot", EntryKind::Reboot)]), None);
+    fn problems_banner_and_list() {
+        let problems = vec![
+            Problem::warning("catnip.toml", Some(Pos::new(1, 1)), "unknown key `x`"),
+            Problem::error("catnip.toml", Some(Pos::new(4, 9)), "boot.timeout: expected an integer, found a string"),
+        ];
+        let mut menu = Menu::new(sample(), Options { problems, ..with(Some(0), Some(5000)) });
+        let (severity, text) = menu.banner().unwrap();
+        assert_eq!(severity, Severity::Error);
+        assert_eq!(text, "catnip.toml:4:9: boot.timeout: expected an integer, found a string (+1 more)");
+        menu.on_key(Key::Char('p'));
+        assert_eq!(menu.view(), &View::Problems);
+        menu.set_problems_geometry(30, 10);
+        menu.on_key(Key::Down);
+        assert_eq!(menu.problems_offset(), 1);
+        menu.on_key(Key::End);
+        assert_eq!(menu.problems_offset(), 20);
+        menu.on_key(Key::Home);
+        assert_eq!(menu.problems_offset(), 0);
+        menu.on_key(Key::Char('q'));
+        assert_eq!(menu.view(), &View::Menu);
+
+        // Without problems the key does nothing, and there is no banner.
+        let mut menu = menu_without_problems();
+        assert_eq!(menu.banner(), None);
+        menu.on_key(Key::Char('p'));
+        assert_eq!(menu.view(), &View::Menu);
+    }
+
+    fn menu_without_problems() -> Menu {
+        menu()
+    }
+
+    #[test]
+    fn hidden_menu_and_zero_timeout_wait_for_a_key() {
+        assert_eq!(start(MenuMode::Hidden, Timeout::Secs(5), 300, true), Start::Grace { ms: 300 });
+        assert_eq!(start(MenuMode::Visible, Timeout::Secs(0), 300, true), Start::Grace { ms: 300 });
+        assert_eq!(start(MenuMode::Visible, Timeout::Secs(5), 300, true), Start::Menu);
+        assert_eq!(start(MenuMode::Visible, Timeout::Forever, 300, true), Start::Menu);
+        assert_eq!(start(MenuMode::Hidden, Timeout::Secs(0), 300, false), Start::Menu);
     }
 
     #[test]

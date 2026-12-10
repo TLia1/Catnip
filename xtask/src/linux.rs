@@ -13,6 +13,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::cpio::Cpio;
+use crate::image::EspFile;
 use crate::root;
 
 /// Contents of the marker files, as `/init` prints them.
@@ -33,29 +34,34 @@ pub fn find_kernel() -> Option<PathBuf> {
         .find(|path| File::open(path).is_ok())
 }
 
-/// The ESP files that make the built-in "Arch Linux" entry boot `kernel`
-/// with `initramfs` (by default the test one) and `cmdline`.
-pub fn esp_files(
-    kernel: &Path,
-    initramfs: Option<&Path>,
-    cmdline: &str,
-    out_dir: &Path,
-) -> Result<Vec<(String, Vec<u8>)>> {
+/// A kernel and its initrds, laid out on the ESP as Arch does.
+pub struct LinuxFiles {
+    pub files: Vec<EspFile>,
+    /// `/vmlinuz-linux`.
+    pub kernel: &'static str,
+    /// The initrds in load order, as paths from the ESP root.
+    pub initrds: Vec<&'static str>,
+}
+
+/// `kernel` at `/vmlinuz-linux` with `initramfs` (by default the two test
+/// initrds) beside it.
+pub fn esp_files(kernel: &Path, initramfs: Option<&Path>, out_dir: &Path) -> Result<LinuxFiles> {
     let kernel = std::fs::read(kernel).with_context(|| format!("reading the kernel {}", kernel.display()))?;
     let mut files = vec![("vmlinuz-linux".to_owned(), kernel)];
-    match initramfs {
+    let initrds = match initramfs {
         Some(path) => {
             let data = std::fs::read(path).with_context(|| format!("reading the initramfs {}", path.display()))?;
             files.push(("initramfs-linux.img".into(), data));
+            vec!["/initramfs-linux.img"]
         }
         None => {
             let (early, main) = test_initrds(out_dir)?;
             files.push(("intel-ucode.img".into(), early));
             files.push(("initramfs-linux.img".into(), main));
+            vec!["/intel-ucode.img", "/initramfs-linux.img"]
         }
-    }
-    files.push(("EFI/catnip/cmdline".into(), format!("{cmdline}\n").into_bytes()));
-    Ok(files)
+    };
+    Ok(LinuxFiles { files, kernel: "/vmlinuz-linux", initrds })
 }
 
 /// The early and main test initrds.

@@ -1,0 +1,5 @@
+/target
+/artifacts
+/coverage
+# What libFuzzer finds; the hand-written inputs live in seeds/.
+/corpus

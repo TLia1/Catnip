@@ -1,0 +1,70 @@
+# Fuzz targets for catnip-core's parsers: everything that reads files an
+# attacker can write on the ESP. Run them with `cargo xtask fuzz`, which
+# needs a nightly toolchain and `cargo install cargo-fuzz`.
+#
+# A workspace of its own, outside the main one, so the pinned stable
+# toolchain never has to build libFuzzer.
+
+[package]
+name = "catnip-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+catnip-core = { path = "../crates/catnip-core" }
+
+[workspace]
+
+[[bin]]
+name = "toml"
+path = "fuzz_targets/toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bls"
+path = "fuzz_targets/bls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pe"
+path = "fuzz_targets/pe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "osrel"
+path = "fuzz_targets/osrel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "version"
+path = "fuzz_targets/version.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "glob"
+path = "fuzz_targets/glob.rs"
+test = false
+doc = false
+bench = false

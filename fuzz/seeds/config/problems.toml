@@ -1,0 +1,9 @@
+[boot]
+timout = 3
+default = 5
+[[entry]]
+id = "a b"
+kernel = "/k"
+efi = "/e"
+[[entry]]
+parent = "missing"

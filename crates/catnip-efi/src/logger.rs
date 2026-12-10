@@ -1,8 +1,10 @@
-//! The `log` backend: every line goes into the in-memory ring and, when the
-//! machine has one, out of the serial port.
+//! The `log` backend: every line goes into the in-memory ring and, with
+//! `debug.serial = true` in `catnip.toml`, out of the serial port too.
 //!
-//! M0 mirrors to serial unconditionally; from M2 on, `debug.serial` in
-//! `catnip.toml` decides. Test events (`CATNIP:EVENT …`) go to serial only.
+//! The configuration is read after the first lines are logged, so serial
+//! starts off; [`configure`] turns it on and replays what the ring already
+//! holds. Test events (`CATNIP:EVENT …`, with `debug.test_events = true`) go
+//! to serial only. A panic writes to serial whatever the configuration.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -20,9 +22,14 @@ use crate::sync::TryLock;
 struct State {
     ring: LogRing,
     serial: Option<SerialPort>,
+    /// Log lines go to serial.
+    mirror: bool,
+    /// Test events go to serial.
+    events: bool,
 }
 
-static STATE: TryLock<State> = TryLock::new(State { ring: LogRing::new(DEFAULT_CAPACITY), serial: None });
+static STATE: TryLock<State> =
+    TryLock::new(State { ring: LogRing::new(DEFAULT_CAPACITY), serial: None, mirror: false, events: false });
 
 static LOGGER: Logger = Logger;
 
@@ -40,10 +47,29 @@ pub fn has_serial() -> bool {
     STATE.try_lock().is_some_and(|s| s.serial.is_some())
 }
 
+/// Applies `[debug]`: mirror the log to serial (starting with the lines
+/// logged so far), and print test events.
+pub fn configure(serial: bool, test_events: bool) {
+    let Some(mut state) = STATE.try_lock() else { return };
+    let state = &mut *state;
+    if serial
+        && !state.mirror
+        && let Some(port) = &mut state.serial
+    {
+        let _ = write!(port.0, "{}", line_break_after_console());
+        for line in state.ring.lines() {
+            let _ = write!(port.0, "{line}\r\n");
+        }
+    }
+    state.mirror = serial;
+    state.events = test_events;
+}
+
 /// Prints a machine-readable `CATNIP:EVENT <what>` line on serial, for the
 /// QEMU integration tests (DESIGN.md, Testing strategy).
 pub fn test_event(what: &str) {
     if let Some(mut state) = STATE.try_lock()
+        && state.events
         && let Some(serial) = &mut state.serial
     {
         let _ = write!(serial.0, "{}CATNIP:EVENT {what}\r\n", line_break_after_console());
@@ -88,17 +114,21 @@ impl Log for Logger {
         }
         // Format before taking the lock: formatting may log, and allocation
         // failure must not leave the lock held.
-        // Our own lines need no origin; other crates' (uefi, later
-        // catnip_core) are prefixed with it.
+        // This crate's lines need no origin; catnip_core's say which
+        // module (`discover: …`), other crates' (uefi) their full path.
         let target = record.target();
         let text = if target == "catnip_efi" || target.starts_with("catnip_efi::") {
             format!("{}", record.args())
+        } else if let Some(module) = target.strip_prefix("catnip_core::") {
+            format!("{module}: {}", record.args())
         } else {
             format!("{target}: {}", record.args())
         };
         let time_us = clock::now_us();
         let Some(mut state) = STATE.try_lock() else { return };
-        if let Some(serial) = &mut state.serial {
+        if state.mirror
+            && let Some(serial) = &mut state.serial
+        {
             let line = LogLine { time_us, level: record.level(), text: text.as_str().into() };
             let _ = write!(serial.0, "{}{line}\r\n", line_break_after_console());
         }

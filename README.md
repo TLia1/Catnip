@@ -2,18 +2,57 @@
 
 A UEFI boot manager for Linux-first machines: themed from text files, snapshot-aware, with a safe kernel command-line editor. See [docs/DESIGN.md](docs/DESIGN.md).
 
-**Status: M1 (first boot).** Catnip shows a text menu, counts down to the default entry and boots it: Linux through the kernel's EFI stub, with a command line and initrds served over LoadFile2, or any other EFI application by chainloading. A boot that fails shows the EFI status and returns to the menu; `L` or F12 opens the log.
+**Status: M2 (config and discovery).** Catnip reads `/EFI/catnip/catnip.toml`, finds what there is to boot, shows a text menu, counts down to the default entry and boots it: Linux through the kernel's EFI stub, with a command line and initrds served over LoadFile2, Unified Kernel Images and any other EFI application by chainloading. A boot that fails shows the EFI status and returns to the menu; `L` or F12 opens the log.
 
-The entries are hard-coded until M2 brings `catnip.toml` and BLS discovery. Each one is listed only when its files exist:
+Nothing is hard-coded any more. The menu lists, in this order:
 
-| Entry | Files |
+| Entries | From |
 | --- | --- |
-| Arch Linux (also LTS, Zen, Hardened) | `/vmlinuz-linux` and `/initramfs-linux.img` at the ESP root, with `/intel-ucode.img` and `/amd-ucode.img` first when present |
-| … (fallback initramfs) | the same, with `/initramfs-linux-fallback.img` |
+| Manual entries, with their sub-entries | `[[entry]]` tables in `catnip.toml` |
+| BLS Type #1 entries | `/loader/entries/*.conf` on the ESP and on an XBOOTLDR partition |
+| Unified Kernel Images | `/EFI/Linux/*.efi`, titled from their `.osrel` section, with the version from `.uname` |
 | Windows Boot Manager | `/EFI/Microsoft/Boot/bootmgfw.efi` on any FAT volume |
+| Other EFI loaders and tools | `/EFI/*/*.efi` on any FAT volume, such as other distributions' shims or an EFI shell |
 | Firmware setup, Reboot, Shut down | built in; firmware setup only when the firmware supports it |
 
-The kernel command line cannot be hard-coded, so it comes from `/EFI/catnip/cmdline` on the ESP, written like `/etc/kernel/cmdline`: one line, or several joined with spaces, `#` lines ignored. This file is an M1 stopgap: M2 replaces it with `options` in `catnip.toml`.
+BLS entries and UKIs sort by `sort-key`, then newest version first; an entry out of boot tries (`+0-3` in its file name) goes last. A discovered entry that boots the same file as a manual one is dropped, and `discovery.hide` removes entries by id glob.
+
+A minimal `catnip.toml` for Arch with the ESP at `/boot` (every key is optional; see [DESIGN.md](docs/DESIGN.md#configuration-system) for all of them):
+
+```toml
+[boot]
+timeout = 5              # seconds; 0 boots at once; -1 waits forever
+default = "arch"         # an id or a glob such as "arch*"; "@saved" arrives in M7
+menu = "visible"         # "hidden": boot the default unless a key is pressed in time
+
+[[entry]]
+id = "arch"
+title = "Arch Linux"
+kernel = "/vmlinuz-linux"
+initrd = ["/intel-ucode.img", "/initramfs-linux.img"]
+options = "root=PARTUUID=... rw"
+
+[[entry]]
+id = "arch-fallback"
+parent = "arch"          # shown under "Arch Linux", inherits its kernel and options
+title = "Arch Linux (fallback initramfs)"
+initrd = ["/intel-ucode.img", "/initramfs-linux-fallback.img"]
+```
+
+Mistakes never leave you without a menu. Unknown keys, wrong types and missing files are listed as problems, with file, line and column, in a banner above the menu and in full behind `P`. A file that does not parse puts Catnip in safe mode: built-in defaults and discovered entries (the `[debug]` table still applies if it comes before the error). `catnipctl check` runs the same parser and discovery on Linux, so you can catch them before rebooting:
+
+```text
+$ sudo catnipctl check
+ESP: /boot
+Configuration: /boot/EFI/catnip/catnip.toml
+/boot/EFI/catnip/catnip.toml:2:1: warning: unknown key `boot.timout`; did you mean `timeout`?
+
+Menu:
+* arch             Arch Linux                       \vmlinuz-linux
+    arch-fallback  Arch Linux (fallback initramfs)  \vmlinuz-linux
+  auto-windows     Windows Boot Manager             \EFI\Microsoft\Boot\bootmgfw.efi
+  ...
+```
 
 ## Requirements
 
@@ -27,33 +66,50 @@ The kernel command line cannot be hard-coded, so it comes from `/EFI/catnip/cmdl
 ```bash
 cargo xtask run                 # build, write a GPT disk with a FAT32 ESP, boot it in QEMU
 cargo xtask run --headless      # same, serial on the terminal only
+cargo xtask run --config my.toml
+                                # boot with your own catnip.toml (checked first)
 cargo xtask run --kernel /usr/lib/modules/$(uname -r)/vmlinuz
-                                # also put a kernel and a test initramfs on the ESP
+                                # also put a kernel, a test initramfs and an entry for them on the ESP
 cargo xtask build --release     # target/xtask/x86_64-release/catnipx64.efi
 cargo xtask build --arch aarch64
 cargo xtask test                # unit tests, no_std builds, QEMU boot tests
 cargo xtask lint                # rustfmt check + Clippy (host and UEFI targets)
+cargo xtask fuzz --time 60      # fuzz the parsers, a minute each (needs nightly and cargo-fuzz)
+cargo run -p catnipctl -- check --esp /boot
+                                # check catnip.toml and the entries on an ESP
 ```
 
-With `--kernel`, the default initramfs is a test one whose `/init` prints the command line and the initrds it received, then powers off. Pass `--initrd PATH` for your own and `--cmdline TEXT` to replace the default `console=tty0 console=ttyS0`.
+Without `--config`, `cargo xtask run` writes a `catnip.toml` that turns on the serial log and, with `--kernel`, adds a `linux` entry. The default initramfs is a test one whose `/init` prints the command line and the initrds it received, then powers off. Pass `--initrd PATH` for your own and `--cmdline TEXT` to replace the default `console=tty0 console=ttyS0`.
 
-`cargo xtask test` boots QEMU twice. The menu test makes a kernel that is not an EFI image fail to load and checks the error dialog, chainloads a stand-in "Windows Boot Manager" (a copy of Catnip), and shuts down from it. The Linux test boots a real kernel through the "Arch Linux" entry and checks that its `/init` saw the exact command line and both initrds.
+`cargo xtask test` boots QEMU three times, with copies of Catnip standing in for Windows, a UKI and a kernel (each reports where it was loaded from and with which options):
+
+- **Menu**: a disk with an ESP and an XBOOTLDR partition, manual entries (one a sub-entry with a hotkey), BLS entries (a duplicate, one out of tries, one broken), a UKI, Windows and a hidden EFI shell. It checks the order of the menu, the error dialog for a kernel that is not an EFI image, then chainloads the UKI, the XBOOTLDR entry and "Windows" in turn, and shuts down.
+- **Safe mode**: a `catnip.toml` with a syntax error is reported with its line, and the countdown boots the discovered default.
+- **Linux**: a hidden menu boots the BLS entry picked by a `default` glob without a key press; the real kernel's `/init` checks the exact command line (from two `options` lines) and both initrds.
+
+`cargo xtask fuzz` runs the fuzz targets in `fuzz/` (TOML, `catnip.toml`, BLS, PE headers, os-release, versions, globs); CI fuzzes them on every change to `catnip-core` and every night.
 
 Under `cargo xtask run`, the serial port is on your terminal: log lines appear there, and keys typed there reach the firmware. Everything else goes after `--`, straight to QEMU, for example `cargo xtask run -- -smp 4`.
 
 ## Trying it on a real machine
 
-M1 expects Arch's layout: the ESP mounted at `/boot`, so kernels sit at its root. Install Catnip as an extra boot entry and boot it once with `BootNext`, so that your current bootloader stays the default and the next reboot goes back to it whatever happens. Secure Boot must be off; signing comes in M8.
+Kernels must sit on a FAT volume: the ESP (Arch's layout with the ESP at `/boot`) or an XBOOTLDR partition. BLS entries written by `kernel-install` or for systemd-boot are picked up as they are. Install Catnip as an extra boot entry and boot it once with `BootNext`, so that your current bootloader stays the default and the next reboot goes back to it whatever happens. Secure Boot must be off; signing comes in M8.
 
 ```bash
 cargo xtask build --release
 sudo install -D -m 0644 target/xtask/x86_64-release/catnipx64.efi /boot/EFI/catnip/catnipx64.efi
 ```
 
-Write the command line without `initrd=` arguments (Catnip passes initrds itself), for example from the running system:
+Without BLS entries, write a `catnip.toml` like the one above to `/boot/EFI/catnip/catnip.toml`, with `options` holding your command line without `initrd=` arguments (Catnip passes initrds itself). This prints the running system's:
 
 ```bash
-sed -E 's/(^| )(initrd|BOOT_IMAGE)=[^ ]*//g' /proc/cmdline | sudo tee /boot/EFI/catnip/cmdline
+sed -E 's/(^| )(initrd|BOOT_IMAGE)=[^ ]*//g' /proc/cmdline
+```
+
+M1's `/EFI/catnip/cmdline` file is no longer read; Catnip shows a warning while it is still there. Check the result before rebooting:
+
+```bash
+sudo cargo run -p catnipctl -- check
 ```
 
 Create the boot entry without adding it to the boot order (`--create-only`), then boot it once. Replace the disk and partition with your ESP's, and `XXXX` with the number `efibootmgr` printed for Catnip:
@@ -70,13 +126,15 @@ sudo efibootmgr --bootnext XXXX
 
 | Path | What |
 | --- | --- |
-| `crates/catnip-core` | `no_std`: entry model, menu state machine, log ring buffer; parsers from M2 |
+| `crates/catnip-core` | `no_std`: TOML parser, `catnip.toml`, BLS, PE and os-release readers, discovery, entry model, menu state machine, log ring buffer |
 | `crates/catnip-ui` | `no_std`: canvas, compositor, fonts, themes (from M4) |
 | `crates/catnip-efi` | The UEFI binary, the only crate that talks to the firmware |
-| `crates/catnipctl` | Linux CLI (from M2) |
+| `crates/catnipctl` | Linux CLI: `check` (more from M3) |
 | `crates/catnip-preview` | Desktop theme previewer (M5) |
 | `xtask` | Build, image, run and test tooling |
 | `tests/linux-init.rs` | The test `/init` that the Linux boot test runs |
+| `fuzz` | cargo-fuzz targets for the parsers, with seed inputs |
+| `.github/workflows` | CI: lint, tests with QEMU, fuzzing |
 
 ## License
 

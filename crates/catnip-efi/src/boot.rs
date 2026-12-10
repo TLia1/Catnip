@@ -33,6 +33,8 @@ const WATCHDOG_SECS: usize = 300;
 const MAX_KERNEL: usize = 256 << 20;
 const MAX_INITRD: usize = 1 << 30;
 const MAX_EFI_APP: usize = 128 << 20;
+/// A UKI carries its initramfs, which may hold firmware for every GPU.
+const MAX_UKI: usize = 512 << 20;
 
 /// `EFI_OS_INDICATIONS_BOOT_TO_FW_UI` in `OsIndications`.
 const BOOT_TO_FW_UI: u64 = 0x1;
@@ -73,12 +75,31 @@ pub fn disarm_watchdog() {
 /// Boots `entry`. Returns only if that failed.
 pub fn boot(entry: &Entry) -> Failure {
     match &entry.kind {
-        EntryKind::Linux { volume, kernel, initrds, cmdline } => linux(volume, kernel, initrds, cmdline),
-        EntryKind::Efi { volume, path, args } => efi_app(volume, path, args.as_deref()),
+        EntryKind::Linux { volume, kernel, initrds, cmdline, legacy_initrd } => {
+            linux(volume, kernel, initrds, &linux_cmdline(cmdline, initrds, *legacy_initrd))
+        }
+        EntryKind::Uki { volume, path, cmdline, .. } => {
+            efi_app(volume, path, cmdline.as_deref(), "Unified Kernel Image", MAX_UKI)
+        }
+        EntryKind::Efi { volume, path, args } => efi_app(volume, path, args.as_deref(), "EFI application", MAX_EFI_APP),
         EntryKind::FirmwareSetup => firmware_setup(),
         EntryKind::Reboot => reset(ResetType::COLD),
         EntryKind::Shutdown => reset(ResetType::SHUTDOWN),
     }
+}
+
+/// The command line, with an `initrd=` argument per initrd for kernels too
+/// old to ask for LoadFile2 when `legacy` is set.
+fn linux_cmdline(cmdline: &str, initrds: &[EfiPath], legacy: bool) -> String {
+    let mut out = String::from(cmdline);
+    for path in initrds.iter().filter(|_| legacy) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("initrd=");
+        out.push_str(path.as_str());
+    }
+    out
 }
 
 /// A Linux kernel through its EFI stub: the command line in `LoadOptions`,
@@ -129,17 +150,19 @@ fn linux(volume: &VolumeRef, kernel: &EfiPath, initrds: &[EfiPath], cmdline: &st
     failure
 }
 
-/// Any other EFI application: Windows Boot Manager, another loader, a tool.
-fn efi_app(volume: &VolumeRef, path: &EfiPath, args: Option<&str>) -> Failure {
+/// Any other EFI application: a UKI, Windows Boot Manager, another loader,
+/// a tool. A UKI's stub takes `args` as the command line in place of its
+/// embedded one, unless Secure Boot is on.
+fn efi_app(volume: &VolumeRef, path: &EfiPath, args: Option<&str>, what: &str, max: usize) -> Failure {
     let volume = match volume::resolve(volume, path) {
         Ok(handle) => handle,
-        Err(e) => return Failure::file("EFI application", path, &e),
+        Err(e) => return Failure::file(what, path, &e),
     };
     let options = match load_options(args.unwrap_or_default()) {
         Ok(options) => options,
         Err(failure) => return failure,
     };
-    let image = match load(volume, path, MAX_EFI_APP, "EFI application") {
+    let image = match load(volume, path, max, what) {
         Ok(image) => image,
         Err(failure) => return failure,
     };
@@ -149,7 +172,10 @@ fn efi_app(volume: &VolumeRef, path: &EfiPath, args: Option<&str>) -> Failure {
         let _ = boot::unload_image(image);
         return failure;
     }
-    info!("starting {path}");
+    match args {
+        Some(args) => info!("starting {path} with arguments: {args}"),
+        None => info!("starting {path}"),
+    }
     start(image, path)
 }
 

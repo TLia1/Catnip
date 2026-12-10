@@ -1,0 +1,38 @@
+[debug]
+serial = true
+
+[boot]
+timeout = -1
+default = "arch*"
+menu = "hidden"
+
+[discovery]
+hide = ["auto-efi-*shell*", "reboot"]
+
+[keys]
+boot = ["Enter", "Space"]
+log = ["F12"]
+
+[[entry]]
+id = "arch"
+title = "Arch Linux"
+volume = "PARTUUID=ca7c0de0-0000-4000-8000-000000000e5b"
+kernel = "/vmlinuz-linux"
+initrd = ["/intel-ucode.img", "/initramfs-linux.img"]
+options = "root=LABEL=arch rw"
+hotkey = "a"
+
+[[entry]]
+id = "arch-rescue"
+parent = "arch"
+options = "systemd.unit=rescue.target"
+
+[[entry]]
+id = "uki"
+uki = "/EFI/Linux/arch.efi"
+volume = "LABEL=ESP"
+
+[[entry]]
+id = "win"
+efi = "/EFI/Microsoft/Boot/bootmgfw.efi"
+volume = "auto"

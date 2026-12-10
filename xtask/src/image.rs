@@ -1,8 +1,9 @@
-//! A GPT disk image holding one FAT32 EFI System Partition, built without
-//! root, loop devices or mtools.
+//! A GPT disk image holding a FAT32 EFI System Partition and, optionally,
+//! an Extended Boot Loader partition (XBOOTLDR), built without root, loop
+//! devices or mtools.
 //!
-//! ESP contents, plus whatever the caller adds (a kernel, initrds, the
-//! command-line file):
+//! ESP contents, plus whatever the caller adds (`catnip.toml`, a kernel,
+//! initrds, BLS entries):
 //!
 //! ```text
 //! /EFI/BOOT/BOOTX64.EFI       the removable-media path, so OVMF boots it with empty NVRAM
@@ -28,14 +29,17 @@ const SECTOR: u64 = 512;
 const MIB: u64 = 1024 * 1024;
 /// A realistic ESP size. The image file is sparse, so it costs ~2 MiB on disk.
 const ESP_SIZE: u64 = 512 * MIB;
-/// 1 MiB before the ESP (alignment, GPT) and 1 MiB after (backup GPT).
-const DISK_SIZE: u64 = ESP_SIZE + 2 * MIB;
+const XBOOTLDR_SIZE: u64 = 64 * MIB;
+/// 1 MiB before the partitions (alignment, GPT) and 1 MiB after (backup GPT).
+const GPT_OVERHEAD: u64 = 2 * MIB;
 const ALIGN_LBAS: u64 = MIB / SECTOR;
 
 /// Fixed identifiers so that tests can rely on `PARTUUID=…` from run to run.
 const DISK_GUID: Uuid = uuid!("ca7c0de0-0000-4000-8000-000000000d15");
 pub const ESP_PARTUUID: Uuid = uuid!("ca7c0de0-0000-4000-8000-000000000e5b");
+pub const XBOOTLDR_PARTUUID: Uuid = uuid!("ca7c0de0-0000-4000-8000-00000000b001");
 const ESP_VOLUME_ID: u32 = 0xCA70_0E5B;
+const XBOOTLDR_VOLUME_ID: u32 = 0xCA70_B001;
 
 /// One file for the ESP: its path from the root, with `/`, and its contents.
 pub type EspFile = (String, Vec<u8>);
@@ -49,45 +53,83 @@ pub fn catnip_files(efi: &Path, arch: Arch) -> Result<Vec<EspFile>> {
     ])
 }
 
-/// Writes a disk image named `name` next to `efi` holding `files`, and
-/// returns its path.
-pub fn write_disk_image(efi: &Path, name: &str, files: &[EspFile]) -> Result<PathBuf> {
+/// Writes a disk image named `name` next to `efi` holding `esp` on the
+/// ESP and, if given, `xbootldr` on an XBOOTLDR partition after it.
+/// Returns its path.
+pub fn write_disk_image(efi: &Path, name: &str, esp: &[EspFile], xbootldr: Option<&[EspFile]>) -> Result<PathBuf> {
     let path = efi.with_file_name(name);
-    write_image(&path, files).with_context(|| format!("writing disk image {}", path.display()))?;
-    eprintln!("xtask: wrote {} (GPT, {} MiB FAT32 ESP, {} files)", path.display(), ESP_SIZE / MIB, files.len());
+    write_image(&path, esp, xbootldr).with_context(|| format!("writing disk image {}", path.display()))?;
+    let extra = xbootldr.map(|f| format!(", {} MiB XBOOTLDR with {} files", XBOOTLDR_SIZE / MIB, f.len()));
+    eprintln!(
+        "xtask: wrote {} (GPT, {} MiB FAT32 ESP with {} files{})",
+        path.display(),
+        ESP_SIZE / MIB,
+        esp.len(),
+        extra.unwrap_or_default()
+    );
     Ok(path)
 }
 
-fn write_image(path: &Path, files: &[EspFile]) -> Result<()> {
-    let mut disk = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
-    disk.set_len(DISK_SIZE)?;
+/// A partition to create and fill.
+struct Partition<'a> {
+    name: &'a str,
+    size: u64,
+    kind: partition_types::Type,
+    uuid: Uuid,
+    format: FormatVolumeOptions,
+    files: &'a [EspFile],
+}
 
-    let (first_lba, last_lba) = write_partition_table(&mut disk)?;
-    let start = first_lba * SECTOR;
-    let end = (last_lba + 1) * SECTOR;
-
-    // Unbuffered on purpose: fscommon's BufStream flushes on drop and swallows errors.
-    let mut esp = StdIoWrapper::new(StreamSlice::new(&mut disk, start, end)?);
-    let options = FormatVolumeOptions::new()
-        .fat_type(FatType::Fat32)
-        .bytes_per_cluster(4096)
-        .hidden_sectors(u32::try_from(first_lba)?)
-        .volume_id(ESP_VOLUME_ID)
-        .volume_label(*b"CATNIP ESP ");
-    fatfs::format_volume(&mut esp, options).context("formatting the ESP")?;
-
-    let fs = FileSystem::new(esp, FsOptions::new()).context("opening the new ESP")?;
-    for (dest, contents) in files {
-        copy_into(&fs, dest, contents).with_context(|| format!("writing /{dest}"))?;
+fn write_image(path: &Path, esp: &[EspFile], xbootldr: Option<&[EspFile]>) -> Result<()> {
+    let mut partitions = vec![Partition {
+        name: "EFI System Partition",
+        size: ESP_SIZE,
+        kind: partition_types::EFI,
+        uuid: ESP_PARTUUID,
+        format: FormatVolumeOptions::new()
+            .fat_type(FatType::Fat32)
+            .bytes_per_cluster(4096)
+            .volume_id(ESP_VOLUME_ID)
+            .volume_label(*b"CATNIP ESP "),
+        files: esp,
+    }];
+    if let Some(files) = xbootldr {
+        partitions.push(Partition {
+            name: "Linux extended boot",
+            size: XBOOTLDR_SIZE,
+            kind: partition_types::FREEDESK_BOOT,
+            uuid: XBOOTLDR_PARTUUID,
+            // FAT16 at this size: the firmware must read that too.
+            format: FormatVolumeOptions::new().volume_id(XBOOTLDR_VOLUME_ID).volume_label(*b"CATNIP XBL "),
+            files,
+        });
     }
-    fs.unmount()?;
+    let disk_size = partitions.iter().map(|p| p.size).sum::<u64>() + GPT_OVERHEAD;
+    let mut disk = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+    disk.set_len(disk_size)?;
+
+    let ranges = write_partition_table(&mut disk, disk_size, &partitions)?;
+    for (partition, (first_lba, last_lba)) in partitions.into_iter().zip(ranges) {
+        let (start, end) = (first_lba * SECTOR, (last_lba + 1) * SECTOR);
+        // Unbuffered on purpose: fscommon's BufStream flushes on drop and swallows errors.
+        let mut volume = StdIoWrapper::new(StreamSlice::new(&mut disk, start, end)?);
+        let format = partition.format.hidden_sectors(u32::try_from(first_lba)?);
+        fatfs::format_volume(&mut volume, format).with_context(|| format!("formatting the {}", partition.name))?;
+        let fs =
+            FileSystem::new(volume, FsOptions::new()).with_context(|| format!("opening the {}", partition.name))?;
+        for (dest, contents) in partition.files {
+            copy_into(&fs, dest, contents).with_context(|| format!("writing /{dest} on the {}", partition.name))?;
+        }
+        fs.unmount()?;
+    }
     disk.flush()?;
     Ok(())
 }
 
-/// Writes the protective MBR and a GPT with one ESP; returns its LBA range.
-fn write_partition_table(disk: &mut File) -> Result<(u64, u64)> {
-    let lbas = DISK_SIZE / SECTOR;
+/// Writes the protective MBR and a GPT with `partitions`, in order; returns
+/// their LBA ranges.
+fn write_partition_table(disk: &mut File, disk_size: u64, partitions: &[Partition<'_>]) -> Result<Vec<(u64, u64)>> {
+    let lbas = disk_size / SECTOR;
     let mbr = ProtectiveMBR::with_lb_size(u32::try_from(lbas - 1).unwrap_or(u32::MAX));
     mbr.overwrite_lba0(disk).context("writing the protective MBR")?;
 
@@ -96,18 +138,25 @@ fn write_partition_table(disk: &mut File) -> Result<(u64, u64)> {
         .logical_block_size(LogicalBlockSize::Lb512)
         .create_from_device(&mut *disk, Some(DISK_GUID))
         .context("creating the GPT")?;
-    let id = gpt
-        .add_partition("EFI System Partition", ESP_SIZE, partition_types::EFI, 0, Some(ALIGN_LBAS))
-        .context("adding the ESP")?;
+    let mut ids = Vec::new();
+    for p in partitions {
+        let id = gpt
+            .add_partition(p.name, p.size, p.kind.clone(), 0, Some(ALIGN_LBAS))
+            .with_context(|| format!("adding the {}", p.name))?;
+        ids.push(id);
+    }
 
     let mut parts = gpt.take_partitions();
-    let esp = parts.get_mut(&id).ok_or_else(|| anyhow!("ESP vanished from the partition table"))?;
-    esp.part_guid = ESP_PARTUUID;
-    let range = (esp.first_lba, esp.last_lba);
-    gpt.update_partitions(parts).context("setting the ESP's PARTUUID")?;
+    let mut ranges = Vec::new();
+    for (id, p) in ids.iter().zip(partitions) {
+        let part = parts.get_mut(id).ok_or_else(|| anyhow!("the {} vanished from the partition table", p.name))?;
+        part.part_guid = p.uuid;
+        ranges.push((part.first_lba, part.last_lba));
+    }
+    gpt.update_partitions(parts).context("setting the PARTUUIDs")?;
     gpt.write().context("writing the GPT")?;
     disk.rewind()?;
-    Ok(range)
+    Ok(ranges)
 }
 
 type Esp<'a> = FileSystem<StdIoWrapper<StreamSlice<&'a mut File>>>;

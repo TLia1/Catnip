@@ -1,0 +1,24 @@
+# Every value type and table form the parser knows.
+title = "basic \"string\" \u00e9 \t"
+path = 'C:\literal'
+multi = """
+line one \
+  continued"""
+raw = '''no \escapes'''
+int = [0, -17, 1_000, 0xdead_beef, 0o755, 0b1101]
+float = [1.5, -0.01, 5e+22, inf, -inf, nan]
+yes = true
+dotted.key.here = 1
+inline = { a = 1, b = { c = [1, 2] } }
+
+[table]
+"quoted key" = "v"
+
+[table.sub]
+x = 1
+
+[[array]]
+name = "first"
+
+[[array]]
+name = "second"
