@@ -526,8 +526,10 @@ pub fn options(parent: &str, subvol: &str, overlay: bool) -> String {
             continue;
         }
         if Some(i) == last_flags {
-            let whole = text(token);
-            let value = whole.split_once('=').map_or("", |(_, v)| v).trim_matches('"');
+            // Without any quotes, as `subvol` reads it: a quote left inside
+            // would split the value differently once `param` quotes it.
+            let whole: String = text(token).chars().filter(|&c| c != '"').collect();
+            let value = whole.split_once('=').map_or("", |(_, v)| v);
             let mut flags: Vec<String> = value
                 .split(',')
                 .filter(|f| !f.is_empty() && !f.starts_with("subvol=") && !f.starts_with("subvolid="))
@@ -1052,6 +1054,9 @@ number = 4
             "rootflags=\"\"",
             "\"root=PARTUUID=x\" rw",
             "  spaced   out  ",
+            // Quotes inside the value (found by the fuzzer).
+            "roo\"\"\"tflags=a b\"\"\"tflags=c d=subvol=@,compress=z",
+            "rootflags=\"a b\"c\" d\"",
         ] {
             for subvol in ["/@snapshots/142/snapshot", "@"] {
                 let options = options(line, subvol, true);

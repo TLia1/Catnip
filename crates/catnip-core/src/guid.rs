@@ -31,6 +31,12 @@ impl Guid {
         digits.next().is_none().then_some(Self(out))
     }
 
+    /// From the bytes in written order, as [`Guid::bytes`] gives them.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
     #[must_use]
     pub const fn bytes(&self) -> [u8; 16] {
         self.0

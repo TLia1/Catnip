@@ -192,7 +192,16 @@ pub fn install(options: &Options) -> Result<(), String> {
 pub fn update(options: &Options) -> Result<(), String> {
     let source = source(options);
     let binary = fs::read(&source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
-    let esp = find_esp(options.esp.as_deref())?;
+    // No ESP mounted (a chroot before it is mounted, a container): nothing
+    // to update, and the pacman hook must not fail over it.
+    let esp = match find_esp(options.esp.as_deref()) {
+        Ok(esp) => esp,
+        Err(e) if options.esp.is_none() => {
+            println!("Catnip is not on any ESP ({e}); `catnipctl install` installs it.");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     let target = esp.root.join(ESP_DIR).join(EFI_NAME);
     let installed = match fs::read(&target) {
         Ok(installed) => installed,
@@ -303,7 +312,10 @@ impl Partition {
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(512);
         let partuuid = volumes::partition(device).partuuid.ok_or_else(|| {
-            format!("cannot find the PARTUUID of {} (is it a GPT partition? is udev running?)", device.display())
+            format!(
+                "cannot find the PARTUUID of {} (is it a GPT partition? catnipctl reads the GPT as root)",
+                device.display()
+            )
         })?;
         // sysfs counts 512-byte sectors whatever the disk's block size.
         Ok(Self {

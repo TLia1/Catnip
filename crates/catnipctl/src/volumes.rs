@@ -72,14 +72,72 @@ fn unescape(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// What udev recorded about the block device behind `device`.
+/// What udev recorded about the block device behind `device`. Where udev's
+/// database has nothing (in a chroot, which gets an empty `/run` of its
+/// own), the type and PARTUUID come from the disk's GPT instead.
 pub fn partition(device: &Path) -> Partition {
     let Some(name) = fs::canonicalize(device).ok().and_then(|p| p.file_name().map(|n| n.to_os_string())) else {
         return Partition::default();
     };
-    let dev = fs::read_to_string(Path::new("/sys/class/block").join(&name).join("dev")).unwrap_or_default();
+    let sys = Path::new("/sys/class/block").join(&name);
+    let dev = fs::read_to_string(sys.join("dev")).unwrap_or_default();
     let data = fs::read_to_string(format!("/run/udev/data/b{}", dev.trim())).unwrap_or_default();
-    parse_udev(&data)
+    let mut partition = parse_udev(&data);
+    if (partition.type_guid.is_none() || partition.partuuid.is_none())
+        && let Some((type_guid, partuuid)) = gpt_of(&sys)
+    {
+        partition.type_guid.get_or_insert(type_guid);
+        partition.partuuid.get_or_insert(partuuid);
+    }
+    partition
+}
+
+/// The type and unique GUIDs of the partition at `sys`
+/// (`/sys/class/block/nvme0n1p1`), read from its disk's GPT; needs read
+/// access to the disk, so root.
+fn gpt_of(sys: &Path) -> Option<(Guid, Guid)> {
+    let number: u32 = fs::read_to_string(sys.join("partition")).ok()?.trim().parse().ok()?;
+    let disk_dir = fs::canonicalize(sys).ok()?.parent()?.to_path_buf();
+    let block: u64 = fs::read_to_string(disk_dir.join("queue/logical_block_size"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(512);
+    let mut disk = File::open(Path::new("/dev").join(disk_dir.file_name()?)).ok()?;
+    gpt_entry(&mut disk, block, number)
+}
+
+/// Partition `number` (from 1) of the GPT on `disk`, whose logical blocks
+/// are `block` bytes: its type and unique GUIDs; `None` for an unused entry
+/// or no GPT.
+pub fn gpt_entry(disk: &mut (impl Read + Seek), block: u64, number: u32) -> Option<(Guid, Guid)> {
+    let mut header = [0u8; 92];
+    disk.seek(SeekFrom::Start(block)).ok()?;
+    disk.read_exact(&mut header).ok()?;
+    if &header[..8] != b"EFI PART" {
+        return None;
+    }
+    let field = |at: usize, len: usize| header[at..at + len].iter().rev().fold(0u64, |n, &b| n << 8 | u64::from(b));
+    let (entries_lba, count, size) = (field(72, 8), field(80, 4), field(84, 4));
+    if number == 0 || u64::from(number) > count || size < 32 {
+        return None;
+    }
+    let mut entry = [0u8; 32];
+    let at = entries_lba.checked_mul(block)?.checked_add((u64::from(number) - 1).checked_mul(size)?)?;
+    disk.seek(SeekFrom::Start(at)).ok()?;
+    disk.read_exact(&mut entry).ok()?;
+    let (type_guid, unique) = (written_order(&entry[..16]), written_order(&entry[16..]));
+    (type_guid != Guid::from_bytes([0; 16])).then_some((type_guid, unique))
+}
+
+/// A GUID from the mixed-endian layout the GPT stores: the first three
+/// fields little-endian.
+fn written_order(b: &[u8]) -> Guid {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&b[..16]);
+    out[..4].reverse();
+    out[4..6].reverse();
+    out[6..8].reverse();
+    Guid::from_bytes(out)
 }
 
 pub fn parse_udev(data: &str) -> Partition {
@@ -261,5 +319,34 @@ mod tests {
         assert_eq!(p.partuuid.unwrap().to_string(), "ca7c0de0-0000-4000-8000-000000000e5b");
         assert_eq!(p.label.as_deref(), Some("ESP"));
         assert_eq!(parse_udev(""), Partition::default());
+    }
+
+    #[test]
+    fn gpt_entries() {
+        // 4096-byte blocks; the entries at LBA 2, 128 bytes each.
+        let block = 4096;
+        let mut disk = vec![0u8; 4 * block];
+        let header = &mut disk[block..];
+        header[..8].copy_from_slice(b"EFI PART");
+        header[72..80].copy_from_slice(&2u64.to_le_bytes());
+        header[80..84].copy_from_slice(&4u32.to_le_bytes());
+        header[84..88].copy_from_slice(&128u32.to_le_bytes());
+        // Partition 2: the ESP, with PARTUUID ca7c0de0-0102-4304-8506-0708090a0b0c.
+        let entry = &mut disk[2 * block + 128..];
+        entry[..16].copy_from_slice(&[
+            0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+        ]);
+        entry[16..32].copy_from_slice(&[
+            0xe0, 0x0d, 0x7c, 0xca, 0x02, 0x01, 0x04, 0x43, 0x85, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        ]);
+        let mut cursor = std::io::Cursor::new(disk);
+        let (type_guid, partuuid) = gpt_entry(&mut cursor, block as u64, 2).unwrap();
+        assert_eq!(Some(type_guid), Guid::parse(guid::ESP_TYPE));
+        assert_eq!(partuuid.to_string(), "ca7c0de0-0102-4304-8506-0708090a0b0c");
+        // Unused, past the end, and with 512-byte blocks no header.
+        assert_eq!(gpt_entry(&mut cursor, block as u64, 1), None);
+        assert_eq!(gpt_entry(&mut cursor, block as u64, 5), None);
+        assert_eq!(gpt_entry(&mut cursor, block as u64, 0), None);
+        assert_eq!(gpt_entry(&mut cursor, 512, 2), None);
     }
 }

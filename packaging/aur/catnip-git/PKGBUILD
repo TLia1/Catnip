@@ -72,6 +72,7 @@ package() {
   install -Dm0644 initramfs/mkinitcpio/hooks/catnip-overlay -t "$pkgdir/usr/lib/initcpio/hooks"
   install -Dm0755 initramfs/dracut/90catnip-overlay/*.sh -t "$pkgdir/usr/lib/dracut/modules.d/90catnip-overlay"
 
-  install -Dm0644 README.md docs/DESIGN.md -t "$pkgdir/usr/share/doc/catnip"
+  install -Dm0644 README.md -t "$pkgdir/usr/share/doc/catnip"
+  install -Dm0644 docs/*.md -t "$pkgdir/usr/share/doc/catnip/docs"
   install -Dm0644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
 }
