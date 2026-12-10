@@ -9,6 +9,15 @@ publish.workspace = true
 
 [dependencies]
 catnip-core.workspace = true
+catnip-ui = { path = "../catnip-ui" }
+png = "0.18.1"
+# The window; built without it (`--no-default-features`), catnip-preview
+# only writes screenshots and checks themes.
+minifb = { version = "0.29.1", optional = true }
+
+[features]
+default = ["window"]
+window = ["dep:minifb"]
 
 [lints]
 workspace = true

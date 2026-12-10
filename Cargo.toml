@@ -42,3 +42,13 @@ panic = "abort"
 lto = true
 opt-level = "s"
 codegen-units = 1
+
+# Firmware stacks are small and unguarded: OVMF's is 128 KiB, shared by
+# every image in a chain of loaders, and overflowing it corrupts the pool
+# below it. Unoptimised, minipng's inflate copies its 3 KB Huffman tables
+# through its frames and needs about 77 KiB to decode a PNG; optimised,
+# about 28 KiB. The fifth chainloaded Catnip of the QEMU menu test
+# overflowed the stack decoding the logo. `gui::tests::the_ui_fits_in_a_
+# small_stack` holds the UI to a budget.
+[profile.dev.package.minipng]
+opt-level = 2

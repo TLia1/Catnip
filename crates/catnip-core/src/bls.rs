@@ -154,6 +154,8 @@ pub fn to_candidate(file_name: &str, bls: BlsEntry, volume: VolumeRef, dir: &Efi
     let mut entry = Entry::new(id, title, kind, Origin::Bls(dir.join(file_name)));
     entry.subtitle = bls.version.clone();
     entry.tries = tries;
+    // `kernel-install` writes the os-release `IMAGE_ID` or `ID` as the sort key.
+    entry.os_ids = bls.sort_key.iter().filter(|key| crate::entry::is_os_id(key)).cloned().collect();
     Ok(Candidate { entry, sort: SortKey { sort_key: bls.sort_key, machine_id: bls.machine_id, version: bls.version } })
 }
 

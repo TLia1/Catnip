@@ -1,9 +1,8 @@
 //! The entry model: every bootable thing becomes one [`Entry`] with a stable
 //! id, whatever its source (DESIGN.md, Boot entries and discovery). The menu,
-//! the boot paths and, later, the theme and the editor only ever see this.
+//! the boot paths, the theme and the editor only ever see this.
 //!
-//! Icons, badges and snapshot children arrive with the milestones that use
-//! them.
+//! Badges and snapshot children arrive with the milestones that use them.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -235,6 +234,13 @@ pub struct Entry {
     /// A key that boots this entry straight from the menu.
     pub hotkey: Option<Key>,
     pub tries: Option<Tries>,
+    /// The icon to show, by name: `icon` in `catnip.toml`, or what
+    /// discovery knows (the EFI shell, the tools). Themes look it up first.
+    pub icon: Option<String>,
+    /// The operating system's `ID` (from os-release, or a BLS `sort-key`),
+    /// then its `ID_LIKE` values: icon names to try after [`Self::icon`]
+    /// (DESIGN.md, Icons).
+    pub os_ids: Vec<String>,
 }
 
 impl Entry {
@@ -249,7 +255,15 @@ impl Entry {
             parent: None,
             hotkey: None,
             tries: None,
+            icon: None,
+            os_ids: Vec::new(),
         }
+    }
+
+    /// The first OS id, if any: `{selected.os}` in theme templates.
+    #[must_use]
+    pub fn os_id(&self) -> Option<&str> {
+        self.os_ids.first().map(String::as_str)
     }
 
     /// Built-in actions rather than operating systems. Themes show them as a
@@ -294,9 +308,30 @@ impl Entry {
     }
 }
 
+/// Whether `text` can be an OS id or icon name: what os-release allows for
+/// `ID`, lower-case letters, digits, `_`, `-` and `.`, and not too long.
+/// Anything else is not used as a file name.
+#[must_use]
+pub fn is_os_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && !text.starts_with('.')
+        && text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_ids() {
+        for good in ["arch", "opensuse-tumbleweed", "rhel", "ubuntu_core", "fedora.41"] {
+            assert!(is_os_id(good), "{good}");
+        }
+        for bad in ["", "Arch", "../x", "a/b", ".hidden", "with space", &"x".repeat(65)] {
+            assert!(!is_os_id(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn from_bls_converts_separators() {

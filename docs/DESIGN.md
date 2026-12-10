@@ -317,7 +317,7 @@ BLS keys Catnip reads: `title`, `version`, `machine-id`, `sort-key`, `linux`, `i
 
 ### Icons
 
-Icon lookup stops at the first hit: the entry's `icon` key → the theme's `icons/<name>.png` → `/EFI/catnip/icons/<name>.png` → the `os_id` → each `ID_LIKE` value from os-release → `generic-linux` or `generic-efi`.
+Icon lookup stops at the first hit. The names tried, in order: the entry's `icon` key, its os-release `ID`, each `ID_LIKE` value, then `generic-linux` or `generic-efi` (tools have their own: `fw-setup`, `reboot`, `shutdown`, `shell`). For each name: the theme's `icons/<name>.png` (then those of the themes it extends) → `/EFI/catnip/icons/<name>.png` → the built-in set.
 
 ### Volumes and filesystems
 
@@ -572,7 +572,8 @@ themes/midnight/
 - **Gradients**: `{ linear = ["$surface", "$bg"], angle = 90 }`.
 - **Lengths**: an integer is logical pixels (multiplied by the display scale); `"50%"` is a share of the parent, which in 1.0 is always the screen; `"auto"` is the content's own size.
 - **Anchors**: `top-left`, `top`, `top-right`, `left`, `center`, `right`, `bottom-left`, `bottom`, `bottom-right`.
-- **Templates** in text: `{selected.title}`, `{selected.subtitle}`, `{selected.os}`, `{seconds}`, `{time}`, `{entries.count}`, `{secureboot}`, `{firmware.vendor}`, `{catnip.version}`.
+- **Templates** in text: `{selected.title}`, `{selected.subtitle}`, `{selected.os}`, `{selected.id}`, `{default.title}`, `{seconds}`, `{time}`, `{date}`, `{entries.count}`, `{secureboot}`, `{firmware.vendor}`, `{catnip.version}`; `{{` and `}}` for braces.
+- **Lengths** may also subtract pixels from a share: `"100% - 96"`. Built-in assets are named with `@`: `@logo`, `@sans`, `@sans-bold`, `@mono`, `@bitmap`.
 
 ### Example: an icon grid (rEFInd style)
 
@@ -697,7 +698,7 @@ color = "$muted/40"
 | `clock` | Time from the firmware clock | `format` |
 | `hints` | Key legend built from the active bindings | `keys`, `separator` |
 | `details` | Selected entry's kernel, version, command line | `fields`, `font` |
-| `snapshots` | Snapshot list panel or overlay | `style`, `date_format`, `row.*` |
+| `snapshots` | Snapshot list panel or overlay (read now, drawn from M6) | `style`, `date_format`, `row.*` |
 | `message` | Error and warning banner | colours per level |
 
 A theme without a `menu` widget is invalid. Widgets draw in file order, so later ones sit on top.
@@ -718,12 +719,16 @@ Each style implements one trait, so a new style is a code change that every exis
 
 ```rust
 pub trait MenuLayout {
-    /// Item rectangles inside `area`, plus the scroll offset to apply.
-    fn arrange(&self, items: &[ItemMetrics], area: Rect, selected: usize) -> Arrangement;
-    /// Which item a direction key moves to.
-    fn navigate(&self, arrangement: &Arrangement, from: usize, dir: Direction) -> usize;
+    /// The items' rectangles for content `width` pixels wide.
+    fn arrange(&self, slots: &[Slot], width: i32) -> Arrangement;
+    /// The slot an arrow moves to from `from`, or `None` at an edge.
+    fn navigate(&self, arrangement: &Arrangement, slots: &[Slot], from: usize, dir: Direction) -> Option<usize>;
+    /// The content's own width, for `size = "auto"`.
+    fn natural_width(&self, slots: &[Slot], max: i32, item_width: &dyn Fn(usize) -> i32) -> i32;
 }
 ```
+
+Scrolling is the widget's, not the style's: it keeps the selected item inside its view. At an edge (`None`), the GUI moves focus to the nearest item of another menu in that direction.
 
 - `list`: vertical rows that scroll; ↑ ↓ move.
 - `grid`: tiles in a row that wrap when `columns` is set; arrows move in two dimensions.
@@ -950,7 +955,7 @@ Install safety: `install` adds Catnip as an extra NVRAM entry and leaves the cur
 
 ### catnip-preview
 
-- A desktop window (`winit` + `softbuffer`, or `minifb`) implementing the `Platform` trait with fixture entries and snapshots from a TOML file.
+- A desktop window (`minifb`, loading X11 or Wayland at run time) that drives `catnip-ui`'s `Gui` and `catnip-core`'s `Menu` directly, over fixture entries from a TOML file; drawing needs no `Platform`. Snapshot fixtures come with M6.
 - Hot reload on file change, keyboard navigation, resolution and scale presets.
 - `--screenshot out.png` renders one frame headless, for CI golden tests and the theme gallery.
 

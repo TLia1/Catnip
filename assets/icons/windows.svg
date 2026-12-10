@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Windows Boot Manager: a generic application window, not Microsoft's logo. Catnip's own drawing (README.md). -->
+  <rect x="14" y="22" width="100" height="84" rx="12" fill="#313244" stroke="#89dceb" stroke-width="5"/>
+  <path d="M14 34 A12 12 0 0 1 26 22 H102 A12 12 0 0 1 114 34 V44 H14 Z" fill="#89dceb"/>
+  <circle cx="30" cy="33" r="4.5" fill="#11111b"/>
+  <circle cx="44" cy="33" r="4.5" fill="#11111b"/>
+  <circle cx="58" cy="33" r="4.5" fill="#11111b"/>
+  <rect x="28" y="58" width="40" height="34" rx="6" fill="#89dceb" opacity="0.55"/>
+  <rect x="76" y="58" width="24" height="8" rx="4" fill="#cdd6f4" opacity="0.7"/>
+  <rect x="76" y="72" width="24" height="8" rx="4" fill="#cdd6f4" opacity="0.5"/>
+  <rect x="76" y="86" width="16" height="6" rx="3" fill="#cdd6f4" opacity="0.4"/>
+</svg>

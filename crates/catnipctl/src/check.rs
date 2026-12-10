@@ -1,25 +1,27 @@
-//! `catnipctl check`: reads `catnip.toml` and the boot entries with the
-//! bootloader's own parser and discovery, and prints every problem with its
-//! file, line and column, then the menu as Catnip will show it.
+//! `catnipctl check`: reads `catnip.toml`, the boot entries and the theme
+//! with the bootloader's own parsers, discovery and theme loader, and
+//! prints every problem with its file, line and column, then the menu as
+//! Catnip will show it.
 
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use catnip_core::config::{self, Loaded};
+use catnip_core::config::{self, Loaded, Scale};
 use catnip_core::diag::{Problem, Severity};
 use catnip_core::discover::{self, Context, Role};
 use catnip_core::entry::{EfiPath, Entry, EntryKind, VolumeRef};
+use catnip_ui::Files as _;
 
 use crate::volumes::{self, HostStorage};
 
 pub const USAGE: &str = "\
 usage: catnipctl check [--esp DIR] [--xbootldr DIR] [--config FILE]
 
-Checks catnip.toml and the boot entries with the bootloader's own parsers,
-prints each problem as FILE:LINE:COLUMN: SEVERITY: MESSAGE, then the menu as
-Catnip will show it. Exits with 1 if there are errors.
+Checks catnip.toml, the boot entries and the theme with the bootloader's own
+parsers, prints each problem as FILE:LINE:COLUMN: SEVERITY: MESSAGE, then the
+menu as Catnip will show it. Exits with 1 if there are errors.
 
   --esp DIR       the ESP's mount point (default: found among /efi, /boot,
                   /boot/efi)
@@ -123,6 +125,33 @@ fn run_on(options: &Options, volumes: Vec<volumes::HostVolume>, out: &mut impl W
         default = chosen.index;
     }
 
+    // The theme, and the fonts and images it names decoded, as the
+    // graphical menu would. Without an ESP only a built-in theme can be.
+    let theme = config.display.theme.as_deref();
+    if esp.is_some() || theme.is_none_or(|t| catnip_ui::Theme::builtin(t).is_some()) {
+        let files = EspFiles { storage: &storage, esp: esp.map(|v| v.info.handle) };
+        let loaded = catnip_ui::theme::load(theme, config.theme_overrides.as_ref(), &files);
+        let toml = format!("{}/theme.toml", catnip_ui::theme::load::folder(&loaded.theme.id));
+        let source = if !matches!(files.read(&toml, usize::MAX), Err(catnip_ui::FileError::NotFound)) {
+            "on the ESP"
+        } else {
+            "built in"
+        };
+        writeln!(out, "Theme: {} (\"{}\", {source})", loaded.theme.id, loaded.theme.name)?;
+        if loaded.fallback {
+            writeln!(out, "  it cannot be used: the menu would be drawn in the built-in default theme")?;
+        }
+        problems.extend(loaded.problems);
+        match catnip_ui::Gui::new(1280, 800, &loaded.theme, Scale::Factor(1.0), &files, &entries) {
+            Ok(mut gui) => problems.extend(gui.take_problems()),
+            Err(e) => {
+                problems.push(Problem::error(&loaded.theme.id, None, format!("the graphical menu cannot start: {e}")))
+            }
+        }
+    } else {
+        writeln!(out, "Theme: {} (not checked without an ESP)", theme.unwrap_or_default())?;
+    }
+
     let real_file = |file: &str| -> String {
         if file == config::FILE
             && let Some(path) = &config_path
@@ -134,6 +163,8 @@ fn run_on(options: &Options, volumes: Vec<volumes::HostVolume>, out: &mut impl W
         };
         match file.strip_prefix("XBOOTLDR:") {
             Some(rest) => on(xbootldr, rest),
+            // A theme's own file: themes/<name>/theme.toml.
+            None if file.starts_with("themes/") => on(esp, &format!("/EFI/catnip/{file}")),
             None if file.starts_with('/') => on(esp, file),
             None => file.to_string(),
         }
@@ -155,6 +186,28 @@ fn run_on(options: &Options, volumes: Vec<volumes::HostVolume>, out: &mut impl W
     let warnings = problems.len() - errors;
     writeln!(out, "\n{}", summary(errors, warnings))?;
     Ok(errors == 0)
+}
+
+/// The ESP for the theme loader.
+struct EspFiles<'a> {
+    storage: &'a HostStorage,
+    esp: Option<usize>,
+}
+
+impl catnip_ui::Files for EspFiles<'_> {
+    fn read(&self, path: &str, max: usize) -> Result<Vec<u8>, catnip_ui::FileError> {
+        use catnip_ui::FileError;
+        let esp = self.esp.ok_or(FileError::NotFound)?;
+        let real = self.storage.resolve(esp, &EfiPath::from_bls(path)).ok_or(FileError::NotFound)?;
+        let meta = fs::metadata(&real).map_err(|e| FileError::Other(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(FileError::NotFound);
+        }
+        if meta.len() > max as u64 {
+            return Err(FileError::TooLarge);
+        }
+        fs::read(&real).map_err(|e| FileError::Other(e.to_string()))
+    }
 }
 
 fn read_config(path: &Path) -> Result<String, String> {
@@ -335,6 +388,42 @@ mod tests {
         assert!(!ok, "{out}");
         assert!(out.contains("safe mode"), "{out}");
         assert!(out.contains(&format!("{}/EFI/catnip/catnip.toml:2:11: error:", esp.0.display())), "{out}");
+    }
+
+    #[test]
+    fn checks_the_theme() {
+        let esp = TempEsp::new(
+            "theme",
+            &[
+                ("EFI/catnip/catnip.toml", "[display]\ntheme = \"mine\"\n"),
+                (
+                    "EFI/catnip/themes/mine/theme.toml",
+                    "[theme]\nname = \"Mine\"\nextends = \"default-grid\"\n[palette]\naccent = \"$acent\"\n\
+                     [background]\nimage = \"missing.png\"\n",
+                ),
+            ],
+        );
+        let (ok, out) = check(&esp);
+        let root = esp.0.display();
+        assert!(!ok, "{out}");
+        assert!(out.contains("Theme: mine (\"Mine\", on the ESP)"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "{root}/EFI/catnip/themes/mine/theme.toml:5:10: error: palette.accent: no colour `acent`"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "{root}/EFI/catnip/themes/mine/missing.png: warning: cannot be used as the background"
+            )),
+            "{out}"
+        );
+
+        let esp = TempEsp::new("builtin-theme", &[("EFI/catnip/catnip.toml", "[display]\ntheme = \"default-grid\"\n")]);
+        let (ok, out) = check(&esp);
+        assert!(ok, "{out}");
+        assert!(out.contains("Theme: default-grid (\"Default grid\", built in)"), "{out}");
     }
 
     #[test]

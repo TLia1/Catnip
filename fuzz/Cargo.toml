@@ -101,3 +101,10 @@ path = "fuzz_targets/font.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "theme"
+path = "fuzz_targets/theme.rs"
+test = false
+doc = false
+bench = false

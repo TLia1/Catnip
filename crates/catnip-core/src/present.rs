@@ -103,7 +103,7 @@ pub fn key_name(menu: &Menu, action: Action) -> Option<String> {
 /// The menu's hint line, from the active bindings so it is never wrong.
 #[must_use]
 pub fn hints(menu: &Menu) -> String {
-    let mut out = String::from("Up/Down select");
+    let mut out = String::from(if menu.moves_sideways() { "Arrows select" } else { "Up/Down select" });
     let mut actions = alloc::vec![Action::Boot];
     if menu.can_edit() {
         actions.push(Action::Edit);

@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 catnip-core.workspace = true
+# The theme loader and renderer, to check a theme as the menu reads it.
+catnip-ui = { path = "../catnip-ui" }
 
 [lints]
 workspace = true

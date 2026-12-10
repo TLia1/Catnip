@@ -30,6 +30,11 @@ kept.
   `code_lengths` array was then indexed out of bounds: a panic. Found by the
   same fuzz target; the PNG is in `fuzz/seeds/image/too-many-codes.png`.
 
+Even so, unoptimised minipng needs about 77 KiB of stack to decode a PNG,
+which a chain of five debug Catnips in QEMU could not spare: the workspace
+builds it optimised in the dev profile too (`Cargo.toml`), which brings it
+to about 28 KiB.
+
 ## Not patched: fontdue 0.9.5
 
 fontdue is used as released. The two faults the `font` fuzz target found

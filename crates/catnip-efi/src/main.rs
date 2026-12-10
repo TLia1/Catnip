@@ -2,8 +2,10 @@
 //!
 //! It reads `\EFI\catnip\catnip.toml` (built-in defaults and a banner if it
 //! is missing or broken), discovers what there is to boot through
-//! [`catnip_core::discover`], and shows the text menu with its countdown, or,
+//! [`catnip_core::discover`], and shows the menu with its countdown, or,
 //! with a hidden menu, boots the default unless a key is pressed in time.
+//! On a GOP display the menu is drawn in the theme `display.theme` names,
+//! from `\EFI\catnip\themes` or built in; without one, as text.
 //! `e` opens the command-line editor on a Linux entry or a UKI; Enter there
 //! boots the edited entry once. The boot paths: Linux through its EFI stub
 //! with a command line and LoadFile2 initrds, UKIs and any other EFI
@@ -37,6 +39,8 @@ mod panic;
 mod screen;
 #[cfg(target_os = "uefi")]
 mod sync;
+#[cfg(target_os = "uefi")]
+mod theme_files;
 #[cfg(target_os = "uefi")]
 mod tui;
 #[cfg(target_os = "uefi")]
@@ -182,11 +186,12 @@ mod app {
         };
         let mut events = Events::new();
         let mut ui = None;
+        let setup = Setup { config: &config, esp, secure_boot };
         loop {
             let index = match pending.take() {
                 Some(index) => index,
                 None => {
-                    let ui = shown(&mut ui, &mut menu, &config.display);
+                    let ui = shown(&mut ui, &mut menu, &setup);
                     let (update, key_at) = match events.wait() {
                         Event::Key(key) => {
                             logger::test_event(&format!("key {}", key.name()));
@@ -228,7 +233,7 @@ mod app {
                 info!("the GOP mode changed while {} ran: setting the display up again", entry.id);
                 ui = None;
             }
-            let shown = shown(&mut ui, &mut menu, &config.display);
+            let shown = shown(&mut ui, &mut menu, &setup);
             apply(shown, &mut menu, update);
         }
     }
@@ -255,16 +260,23 @@ mod app {
         }
     }
 
+    /// What setting the UI up needs.
+    struct Setup<'a> {
+        config: &'a config::Config,
+        esp: Option<Handle>,
+        secure_boot: &'static str,
+    }
+
     /// The UI, set up and drawn whole the first time it is needed: graphics
     /// if the firmware has a GOP and the screen buffers fit, else text.
-    fn shown<'a>(ui: &'a mut Option<Ui>, menu: &mut Menu, display: &config::Display) -> &'a mut Ui {
+    fn shown<'a>(ui: &'a mut Option<Ui>, menu: &mut Menu, setup: &Setup<'_>) -> &'a mut Ui {
         ui.get_or_insert_with(|| {
             // Only the editor needs these; a menu that boots without
             // showing itself never looks.
             let partitions = volume::partuuids();
             info!("{} GPT partitions visible", partitions.len());
             menu.set_partitions(partitions);
-            let mut ui = graphics(display).unwrap_or_else(|| {
+            let mut ui = graphics(setup, menu).unwrap_or_else(|| {
                 logger::test_event("display text");
                 Ui::Text(Tui::new())
             });
@@ -276,19 +288,40 @@ mod app {
         })
     }
 
-    fn graphics(display: &config::Display) -> Option<Ui> {
+    /// The graphical UI in the configured theme. The theme's problems, and
+    /// those with the files it names, join the menu's.
+    fn graphics(setup: &Setup<'_>, menu: &mut Menu) -> Option<Ui> {
+        let display = &setup.config.display;
         let gop = Gop::open(display.resolution)?;
         let (width, height) = gop.size();
         // The text console must not draw over the canvas: hide its cursor
         // now, and write nothing to it while graphics are up.
         crate::screen::with(|out| out.enable_cursor(false));
-        if let Some(theme) = &display.theme {
-            info!("display.theme = \"{theme}\": theme folders come with M5; using the built-in list theme");
-        }
         let start = clock::now_us();
-        match catnip_ui::Gui::new(width, height, catnip_ui::Theme::default_list(), display.scale) {
+        let files = crate::theme_files::EspFiles(setup.esp);
+        let loaded = catnip_ui::theme::load(display.theme.as_deref(), setup.config.theme_overrides.as_ref(), &files);
+        info!("theme {} (\"{}\") read in {} us", loaded.theme.id, loaded.theme.name, clock::now_us() - start);
+        match catnip_ui::Gui::new(width, height, &loaded.theme, display.scale, &files, menu.entries()) {
             Ok(mut gui) => {
                 gui.set_log(logger::lines);
+                gui.set_env(catnip_ui::Env {
+                    firmware_vendor: format!("{}", system::firmware_vendor()),
+                    secure_boot: setup.secure_boot.into(),
+                });
+                gui.set_clock(crate::theme_files::now);
+                let mut problems = loaded.problems;
+                problems.extend(gui.take_problems());
+                for problem in &problems {
+                    warn!("{problem}");
+                    logger::test_event(&format!("problem {}", problem_event(problem)));
+                }
+                logger::test_event(&format!(
+                    "theme id={} fallback={} problems={}",
+                    loaded.theme.id,
+                    if loaded.fallback { "yes" } else { "no" },
+                    problems.len()
+                ));
+                menu.add_problems(problems);
                 info!("graphics ready in {} us", clock::now_us() - start);
                 logger::test_event(&format!("display graphics {width}x{height}"));
                 Some(Ui::Graphics(Box::new(gui), gop))

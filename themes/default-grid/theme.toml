@@ -1,0 +1,96 @@
+# Catnip's other built-in theme: a rEFInd-like row of icons, with the
+# tools as small icons underneath. The palette, background and fonts are
+# the list's; only the widgets change. To use it:
+#
+#   [display]
+#   theme = "default-grid"
+
+[theme]
+name = "Default grid"
+format = 1
+extends = "default-list"
+
+[[widget]]
+type = "image"
+file = "@logo"
+anchor = "top"
+offset = [0, 40]
+size = [48, 48]
+
+[[widget]]
+type = "message"
+anchor = "top"
+offset = [0, 106]
+size = ["100% - 96", 40]
+max_width = 1100
+
+[[widget]]
+type = "menu"
+source = "entries"
+style = "grid"
+anchor = "center"
+offset = [0, -60]
+size = ["100% - 96", "auto"]
+max_height = "100% - 470"   # clear of the banner and the title below
+columns = "auto"           # as many tiles to a row as fit
+[widget.item]
+icon_size = 112
+label = "below"
+width = 168
+spacing = 20
+padding = 14
+[widget.item.normal]
+text = "$muted"
+[widget.item.selected]
+background = "$accent/14"
+border = { width = 2, color = "$accent", radius = 18 }
+text = "$strong"
+subtitle = "$muted"
+font = "bold"
+icon_scale = 1.1
+
+# The tiles cut long titles short: the selected one in full.
+[[widget]]
+type = "label"
+text = "{selected.title}"
+font = "title"
+color = "$strong"
+anchor = "bottom"
+offset = [0, -204]
+size = ["100% - 96", "auto"]
+
+# Firmware setup, reboot, shut down.
+[[widget]]
+type = "menu"
+source = "tools"
+style = "grid"
+anchor = "bottom"
+offset = [0, -132]
+size = ["auto", "auto"]
+[widget.item]
+icon_size = 36
+label = "hidden"
+spacing = 16
+padding = 10
+[widget.item.selected]
+background = "$accent/14"
+border = { width = 2, color = "$accent", radius = 14 }
+
+[[widget]]
+type = "details"
+anchor = "bottom"
+offset = [0, -100]
+size = [900, "auto"]
+max_width = "100% - 96"
+
+[[widget]]
+type = "countdown"
+anchor = "bottom"
+offset = [0, -74]
+size = ["100% - 96", "auto"]
+
+[[widget]]
+type = "hints"
+anchor = "bottom"
+offset = [0, -48]
+size = ["100% - 96", "auto"]

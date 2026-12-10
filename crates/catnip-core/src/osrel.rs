@@ -38,6 +38,20 @@ impl OsRelease {
     pub fn title(&self) -> Option<&str> {
         self.get("PRETTY_NAME").or_else(|| self.get("NAME")).or_else(|| self.get("ID"))
     }
+
+    /// `ID`, then each `ID_LIKE` value, skipping any that is not a valid
+    /// id: the icon names to try for this system (DESIGN.md, Icons).
+    #[must_use]
+    pub fn os_ids(&self) -> Vec<String> {
+        let like = self.get("ID_LIKE").unwrap_or_default().split_ascii_whitespace();
+        let mut ids: Vec<String> = Vec::new();
+        for id in self.get("ID").into_iter().chain(like) {
+            if crate::entry::is_os_id(id) && !ids.iter().any(|known| known == id) {
+                ids.push(id.into());
+            }
+        }
+        ids
+    }
 }
 
 /// A shell-style value: `"…"` with `\"`, `\\`, `` \` `` and `\$` escapes,
@@ -89,6 +103,14 @@ mod tests {
         assert_eq!(os.get("C"), Some("plain"));
         assert_eq!(os.get("D"), None);
         assert_eq!(os.get("K-1"), None);
+    }
+
+    #[test]
+    fn os_ids_are_id_then_id_like() {
+        let os = OsRelease::parse("ID=endeavouros\nID_LIKE=\"arch  Arch ../x arch\"\n");
+        assert_eq!(os.os_ids(), ["endeavouros", "arch"]);
+        assert_eq!(OsRelease::parse("ID_LIKE=debian").os_ids(), ["debian"]);
+        assert!(OsRelease::parse("ID=\"Not An Id\"").os_ids().is_empty());
     }
 
     #[test]

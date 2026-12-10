@@ -64,8 +64,6 @@ pub struct ManualEntry {
     pub entry: Entry,
     /// Where its `[[entry]]` header is, for later problems such as a missing file.
     pub pos: Pos,
-    /// Icon name (M5).
-    pub icon: Option<String>,
     /// Snapshot group attached to this entry (M6).
     pub snapshots: Option<String>,
 }
@@ -728,7 +726,16 @@ impl Reader {
         }
         let mut raw = Raw { id, id_pos, pos, ..Raw::default() };
         raw.title = self.string(t, P, "title").map(|(s, _)| s);
-        raw.icon = self.string(t, P, "icon").map(|(s, _)| s);
+        if let Some((icon, pos)) = self.string(t, P, "icon") {
+            if crate::entry::is_os_id(icon) {
+                raw.icon = Some(icon);
+            } else {
+                self.error(
+                    pos,
+                    format!("entry.icon: expected an icon name (lower-case letters, digits, `-`, `_`, `.`), found \"{icon}\""),
+                );
+            }
+        }
         raw.options = self.string(t, P, "options").map(|(s, _)| s);
         raw.snapshots = self.string(t, P, "snapshots").map(|(s, _)| s);
         raw.parent = self.string(t, P, "parent");
@@ -882,12 +889,8 @@ impl Reader {
         let mut entry = Entry::new(raw.id, title, kind, Origin::Config);
         entry.parent = raw.parent.map(|(p, _)| p.into());
         entry.hotkey = raw.hotkey.map(|(key, _)| key);
-        Some(ManualEntry {
-            entry,
-            pos: raw.pos,
-            icon: pick(raw.icon, from_parent(|p| p.icon)),
-            snapshots: raw.snapshots.map(String::from),
-        })
+        entry.icon = pick(raw.icon, from_parent(|p| p.icon));
+        Some(ManualEntry { entry, pos: raw.pos, snapshots: raw.snapshots.map(String::from) })
     }
 }
 
@@ -1035,7 +1038,7 @@ volume = "auto"
         assert_eq!(ids, ["arch", "arch-fallback", "windows"]);
 
         let arch = &config.entries[0];
-        assert_eq!(arch.icon.as_deref(), Some("arch"));
+        assert_eq!(arch.entry.icon.as_deref(), Some("arch"));
         assert_eq!(arch.snapshots.as_deref(), Some("root"));
         assert_eq!(arch.pos, Pos::new(34, 1));
 
@@ -1047,7 +1050,7 @@ volume = "auto"
         assert_eq!(initrds[1].as_str(), r"\initramfs-linux-fallback.img");
         assert!(cmdline.starts_with("root=PARTUUID="), "inherited");
         assert_eq!(volume, &VolumeRef::Esp);
-        assert_eq!(config.entries[1].icon.as_deref(), Some("arch"), "inherited");
+        assert_eq!(config.entries[1].entry.icon.as_deref(), Some("arch"), "inherited");
         assert_eq!(config.entries[1].snapshots, None, "not inherited");
 
         let EntryKind::Efi { volume, path, args } = &config.entries[2].entry.kind else { panic!() };

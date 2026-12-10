@@ -2,9 +2,9 @@
 //! crates for every UEFI target, and QEMU boot tests driven over serial.
 //!
 //! Each disk carries a `catnip.toml` with `debug.test_events`, so Catnip
-//! prints `CATNIP:EVENT …` lines on serial (`problem`, `ready`, `display`,
-//! `frame`, `key`, `select`, `editor`, `editor-warnings`, `editor-cancel`,
-//! `boot`, `boot-failed`); the tests wait for them and type keys back
+//! prints `CATNIP:EVENT …` lines on serial (`problem`, `ready`, `theme`,
+//! `display`, `frame`, `key`, `select`, `editor`, `editor-warnings`,
+//! `editor-cancel`, `boot`, `boot-failed`); the tests wait for them and type keys back
 //! through the serial console, where OVMF's terminal driver turns VT100
 //! sequences and control codes into key presses. Copies of Catnip stand in
 //! for Windows, a UKI and a kernel: chainloading one starts another Catnip,
@@ -32,6 +32,11 @@
 //!   full-screen redraws, the times are reported). QMP `screendump` checks
 //!   the frame: its size, the background, and the selection moving down a
 //!   row on Down.
+//! - **Theme**, M5's: a theme on the ESP extends the bundled grid, and
+//!   `[theme_overrides]` recolours it. The arrows move through the grid in
+//!   two dimensions and down into the tools' row and back, and a
+//!   screenshot shows the override's accent. A theme with a syntax error is
+//!   reported with its line and replaced by the built-in default.
 //! - **Safe mode**: a `catnip.toml` with a syntax error still gets its
 //!   `[debug]` settings, reports the error with line and column, and the
 //!   discovered default boots when the countdown ends.
@@ -90,7 +95,7 @@ const DEBUG: &str = "[debug]\nserial = true\ntest_events = true\n";
 const CONFIG_PATH: &str = "EFI/catnip/catnip.toml";
 
 /// The QEMU tests, by the names `cargo xtask test NAME…` takes.
-const QEMU_TESTS: &[&str] = &["menu", "safe-mode", "graphics", "linux", "editor"];
+const QEMU_TESTS: &[&str] = &["menu", "safe-mode", "graphics", "theme", "linux", "editor"];
 
 pub fn run(args: &TestArgs) -> Result<ExitCode> {
     for name in &args.tests {
@@ -122,6 +127,9 @@ pub fn run(args: &TestArgs) -> Result<ExitCode> {
     }
     if wanted("graphics") {
         graphics_test().context("QEMU graphics test")?;
+    }
+    if wanted("theme") {
+        theme_test(&efi).context("QEMU theme test")?;
     }
     if wanted("linux") || wanted("editor") {
         match linux::find_kernel() {
@@ -574,6 +582,102 @@ fn graphics_at(disk: &Path, width: usize, height: usize, kvm: bool) -> Result<()
     vm.expect_clean_exit()
 }
 
+const THEME_CONFIG: &str = r##"
+[boot]
+timeout = -1
+
+[display]
+theme = "mine"
+
+[theme_overrides]
+palette.accent = "#f5c2e7"
+
+[[entry]]
+id = "arch"
+title = "Arch Linux"
+kernel = "/EFI/catnip/catnipx64.efi"
+
+[[entry]]
+id = "fedora"
+title = "Fedora Linux"
+kernel = "/EFI/catnip/catnipx64.efi"
+"##;
+
+/// Everything from the bundled grid but its name.
+const THEME_MINE: &str = "[theme]\nname = \"Mine\"\nformat = 1\nextends = \"default-grid\"\n";
+const THEME_BROKEN: &str = "[theme]\nname = \"Broken\"\n[[widget]\ntype = \"menu\"\n";
+/// `palette.accent` as `[theme_overrides]` sets it.
+const PINK: [u8; 3] = [0xf5, 0xc2, 0xe7];
+
+/// M5: a theme from the ESP, inheritance, overrides, arrows in a grid, and
+/// the fallback for a broken theme.
+fn theme_test(efi: &Path) -> Result<()> {
+    let catnip = std::fs::read(efi)?;
+    let mut esp = image::catnip_files(efi, Arch::X86_64)?;
+    esp.extend(files(&[
+        (CONFIG_PATH, format!("{DEBUG}{THEME_CONFIG}").as_bytes()),
+        ("EFI/catnip/themes/mine/theme.toml", THEME_MINE.as_bytes()),
+        ("EFI/Microsoft/Boot/bootmgfw.efi", &catnip),
+    ]));
+    let disk = image::write_disk_image(efi, "disk-theme.img", &esp, None)?;
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let extra = [
+        "-vga".to_owned(),
+        "none".to_owned(),
+        "-device".to_owned(),
+        "VGA,xres=1280,yres=800".to_owned(),
+        "-qmp".to_owned(),
+        format!("tcp:127.0.0.1:{port},server=on,wait=off"),
+    ];
+    let mut vm = Vm::start_with(&disk, qemu::Display::Offscreen, &extra)?;
+    let mut qmp = Qmp::connect(port)?;
+    vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT theme id=mine fallback=no problems=0", STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT display graphics 1280x800", STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT frame first us=", STEP_TIMEOUT)?;
+    // One row of three systems; under it, the tools, narrower, centred.
+    vm.press_to(RIGHT, "fedora")?;
+    vm.press_to(DOWN, "reboot")?;
+    vm.press_to(UP, "fedora")?;
+    vm.press_to(RIGHT, "auto-windows")?;
+    vm.press_to(LEFT, "fedora")?;
+    let shot = disk.with_file_name("screen-theme.ppm");
+    let screen = qmp.screendump(&shot)?;
+    let pink = (0..screen.height)
+        .flat_map(|y| (0..screen.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| near(screen.pixel(x, y), PINK, 4))
+        .count();
+    // The selected tile's border, two pixels around 168 by about 170.
+    if pink < 500 {
+        bail!("only {pink} pixels in the overridden accent colour; is the selection drawn in it?");
+    }
+    vm.press_to(RIGHT, "auto-windows")?;
+    vm.press_to(DOWN, "shutdown")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=shutdown", STEP_TIMEOUT)?;
+    vm.expect_clean_exit()?;
+
+    // A broken theme: the problem, with its line, and the default list.
+    let mut esp = image::catnip_files(efi, Arch::X86_64)?;
+    let config = format!("{DEBUG}[boot]\ntimeout = -1\n[display]\ntheme = \"broken\"\n");
+    esp.extend(files(&[
+        (CONFIG_PATH, config.as_bytes()),
+        ("EFI/catnip/themes/broken/theme.toml", THEME_BROKEN.as_bytes()),
+    ]));
+    let disk = image::write_disk_image(efi, "disk-theme-broken.img", &esp, None)?;
+    let mut vm = Vm::start(&disk, qemu::Display::Offscreen)?;
+    vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT problem error themes/broken/theme.toml:3:", STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT theme id=default-list fallback=yes problems=1", STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT display graphics", STEP_TIMEOUT)?;
+    vm.select("shutdown")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=shutdown", STEP_TIMEOUT)?;
+    vm.expect_clean_exit()?;
+    eprintln!("xtask: theme: an ESP theme with overrides, grid arrows, and the fallback for a broken theme");
+    Ok(())
+}
+
 /// The number after `key` in `line`.
 fn number_after(line: &str, key: &str) -> Result<u64> {
     let rest = line.split_once(key).map(|(_, r)| r).with_context(|| format!("no `{key}` in: {line}"))?;
@@ -813,6 +917,16 @@ impl Vm {
             }
         }
         bail!("never reached entry `{id}`\n{}", self.tail())
+    }
+
+    /// Presses `keys` once and fails unless the entry `id` is then selected.
+    fn press_to(&mut self, keys: &[u8], id: &str) -> Result<()> {
+        self.send(keys)?;
+        let line = self.expect("CATNIP:EVENT select id=", STEP_TIMEOUT)?;
+        if !line.trim_end().ends_with(&format!("id={id}")) {
+            bail!("wanted `{id}` selected, got: {line}\n{}", self.tail());
+        }
+        Ok(())
     }
 
     /// Waits for QEMU to exit on its own, successfully (a power-off).

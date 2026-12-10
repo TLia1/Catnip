@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Any other EFI application: a chip with a start arrow. Catnip's own drawing (README.md). -->
+  <g fill="#89b4fa">
+    <rect x="44" y="14" width="8" height="18" rx="3"/><rect x="60" y="14" width="8" height="18" rx="3"/><rect x="76" y="14" width="8" height="18" rx="3"/>
+    <rect x="44" y="96" width="8" height="18" rx="3"/><rect x="60" y="96" width="8" height="18" rx="3"/><rect x="76" y="96" width="8" height="18" rx="3"/>
+    <rect x="14" y="44" width="18" height="8" rx="3"/><rect x="14" y="60" width="18" height="8" rx="3"/><rect x="14" y="76" width="18" height="8" rx="3"/>
+    <rect x="96" y="44" width="18" height="8" rx="3"/><rect x="96" y="60" width="18" height="8" rx="3"/><rect x="96" y="76" width="18" height="8" rx="3"/>
+  </g>
+  <rect x="28" y="28" width="72" height="72" rx="12" fill="#313244" stroke="#89b4fa" stroke-width="5"/>
+  <path d="M56 48 L80 64 L56 80 Z" fill="#a6e3a1" stroke="#a6e3a1" stroke-width="6" stroke-linejoin="round"/>
+</svg>

@@ -272,6 +272,50 @@ impl Canvas {
         }
     }
 
+    /// A linear gradient over `rect` with its corners rounded to `radius`:
+    /// a panel or a tile filled with a gradient. The inside is drawn as
+    /// [`Self::gradient`] draws it, the corners pixel by pixel.
+    pub fn gradient_rounded(&mut self, rect: Rect, radius: i32, from: Color, to: Color, angle: i32) {
+        let r = clamp_radius(rect, radius);
+        let clip = self.clip;
+        let inside = [
+            Rect::new(rect.x, rect.y + r, rect.w, rect.h - 2 * r),
+            Rect::new(rect.x + r, rect.y, rect.w - 2 * r, r),
+            Rect::new(rect.x + r, rect.bottom() - r, rect.w - 2 * r, r),
+        ];
+        for part in inside {
+            self.clip = clip.intersect(&part);
+            self.gradient(rect, from, to, angle);
+        }
+        self.clip = clip;
+        if r == 0 {
+            return;
+        }
+        let (dx, dy) = direction(angle);
+        let corners =
+            [(rect.x, rect.y), (rect.right(), rect.y), (rect.x, rect.bottom()), (rect.right(), rect.bottom())];
+        let dots = corners.map(|(x, y)| i64::from(x) * dx + i64::from(y) * dy);
+        let lo = *dots.iter().min().unwrap_or(&0);
+        let span = (*dots.iter().max().unwrap_or(&1) - lo).max(1);
+        let (a, b) = (from.premul(), to.premul());
+        let squares = [
+            Rect::new(rect.x, rect.y, r, r),
+            Rect::new(rect.right() - r, rect.y, r, r),
+            Rect::new(rect.x, rect.bottom() - r, r, r),
+            Rect::new(rect.right() - r, rect.bottom() - r, r, r),
+        ];
+        for square in squares {
+            let area = square.intersect(&clip);
+            for y in area.y..area.bottom() {
+                for x in area.x..area.right() {
+                    let t = (i64::from(x) * dx + i64::from(y) * dy - lo) * 65536 / span;
+                    let pixel = lerp_pixel(a, b, level(t, 8) as u32);
+                    self.plot(x, y, pixel, rounded_coverage(rect, r, x, y));
+                }
+            }
+        }
+    }
+
     /// Draws `image` with its top-left corner at `x`, `y`, at `opacity` / 255.
     pub fn draw_image(&mut self, image: &Image, x: i32, y: i32, opacity: u8) {
         let dest = Rect::new(x, y, image.width() as i32, image.height() as i32).intersect(&self.clip);
@@ -600,6 +644,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rounded_gradients_round_their_corners() {
+        let mut c = canvas(40, 40);
+        c.clear(Color::BLACK);
+        let (from, to) = (Color::rgb(200, 0, 0), Color::rgb(0, 0, 200));
+        c.gradient_rounded(Rect::new(0, 0, 40, 40), 10, from, to, 90);
+        // The corner is left out, the edges' middles are the ends.
+        assert_eq!(c.pixel(0, 0), Color::BLACK.premul());
+        assert!(color::unpremul(c.pixel(20, 0)).r > 180);
+        assert!(color::unpremul(c.pixel(20, 39)).b > 180);
+        // Anti-aliased: some corner pixel is part covered.
+        let partial = (0..10).any(|i| {
+            let p = color::unpremul(c.pixel(i, 2));
+            p.r > 0 && p.r < 150
+        });
+        assert!(partial);
     }
 
     #[test]

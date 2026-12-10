@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Shut down: the power symbol (IEC 60417-5009). Catnip's own drawing (README.md). -->
+  <path d="M84.6 40.6 A34 34 0 1 1 43.4 40.6" fill="none" stroke="#f38ba8" stroke-width="11" stroke-linecap="round"/>
+  <path d="M64 22 V62" stroke="#f38ba8" stroke-width="11" stroke-linecap="round"/>
+</svg>

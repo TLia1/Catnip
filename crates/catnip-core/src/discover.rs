@@ -135,13 +135,20 @@ pub fn discover<S: Storage>(storage: &S, cx: &Context<'_>) -> Found {
     }
     let mut tools = Vec::new();
     if cx.firmware_setup && discovery.firmware_setup {
-        tools.push(Entry::new("fw-setup", "Firmware setup", EntryKind::FirmwareSetup, Origin::Builtin));
+        tools.push(tool("fw-setup", "Firmware setup", EntryKind::FirmwareSetup));
     }
-    tools.push(Entry::new("reboot", "Reboot", EntryKind::Reboot, Origin::Builtin));
-    tools.push(Entry::new("shutdown", "Shut down", EntryKind::Shutdown, Origin::Builtin));
+    tools.push(tool("reboot", "Reboot", EntryKind::Reboot));
+    tools.push(tool("shutdown", "Shut down", EntryKind::Shutdown));
 
     let entries = merge(manual, sorted.into_iter().map(|c| c.entry).chain(auto), tools, &discovery.hide);
     Found { entries, problems }
+}
+
+/// A built-in action, its icon named after its id.
+fn tool(id: &str, title: &str, kind: EntryKind) -> Entry {
+    let mut entry = Entry::new(id, title, kind, Origin::Builtin);
+    entry.icon = Some(id.into());
+    entry
 }
 
 /// The `[[entry]]` tables, with each `PARTUUID` of the ESP itself turned
@@ -312,6 +319,7 @@ fn uki<S: Storage>(
     let mut entry = Entry::new(format!("{stem}.efi"), title, kind, Origin::Uki);
     entry.subtitle = version.clone();
     entry.tries = tries;
+    entry.os_ids = osrel.os_ids();
     let sort_key = osrel.get("IMAGE_ID").or_else(|| osrel.get("ID")).map(String::from);
     Ok(Some(Candidate { entry, sort: SortKey { sort_key, machine_id: None, version } }))
 }
@@ -342,7 +350,9 @@ fn windows_entries<S: Storage>(storage: &S, volumes: &[VolumeInfo<S::Volume>], o
         let id =
             if count == 0 { "auto-windows".to_string() } else { format!("auto-windows-{}", suffix(volume, count)) };
         let kind = EntryKind::Efi { volume: volume_ref(volume), path: path.clone(), args: None };
-        out.push(Entry::new(id, "Windows Boot Manager", kind, Origin::Auto));
+        let mut entry = Entry::new(id, "Windows Boot Manager", kind, Origin::Auto);
+        entry.os_ids = alloc::vec!["windows".into()];
+        out.push(entry);
     }
 }
 
@@ -421,7 +431,16 @@ fn efi_app_entries<S: Storage>(
                     base
                 };
                 let kind = EntryKind::Efi { volume: volume_ref(volume), path: dir_path.join(file), args: None };
-                out.push(Entry::new(id, title, kind, Origin::Auto));
+                let mut entry = Entry::new(id, title, kind, Origin::Auto);
+                // A distribution's loader: its directory is its os-release ID.
+                let dir_id = slug(&dir.name);
+                if vendor.is_some() && crate::entry::is_os_id(&dir_id) {
+                    entry.os_ids.push(dir_id);
+                }
+                if stem.to_ascii_lowercase().starts_with("shell") {
+                    entry.icon = Some("shell".into());
+                }
+                out.push(entry);
             }
         }
     }
@@ -697,6 +716,18 @@ options = "root=x"
         assert_eq!(volume, &VolumeRef::PartUuid(Guid::parse(XBL_UUID).unwrap()));
         assert_eq!(get("auto-efi-ubuntu-shimx64").title, "Ubuntu");
         assert_eq!(get("broken").tries, Some(Tries { left: 0, done: 3 }));
+        // What icons are looked up by.
+        assert_eq!(fedora.os_ids, ["fedora"]);
+        assert_eq!(get("xbl").os_ids, ["zzz"]);
+        assert!(get("arch-6.12.9").os_ids.is_empty());
+        assert_eq!(get("auto-windows").os_ids, ["windows"]);
+        assert_eq!(get("auto-efi-ubuntu-shimx64").os_ids, ["ubuntu"]);
+        assert_eq!(get("reboot").icon.as_deref(), Some("reboot"));
+        assert_eq!(get("fw-setup").icon.as_deref(), Some("fw-setup"));
+        let shown = run(&storage, "");
+        let shell = shown.entries.iter().find(|e| e.id.as_str() == "auto-efi-tools-shellx64").unwrap();
+        assert_eq!(shell.icon.as_deref(), Some("shell"));
+        assert!(shell.os_ids.is_empty(), "`tools` is no operating system");
     }
 
     #[test]

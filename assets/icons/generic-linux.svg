@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Any Linux system without an icon of its own: a penguin. Catnip's own drawing (README.md). -->
+  <ellipse cx="44" cy="111" rx="15" ry="7" fill="#fab387"/>
+  <ellipse cx="84" cy="111" rx="15" ry="7" fill="#fab387"/>
+  <ellipse cx="29" cy="76" rx="9" ry="22" fill="#45475a" transform="rotate(18 29 76)"/>
+  <ellipse cx="99" cy="76" rx="9" ry="22" fill="#45475a" transform="rotate(-18 99 76)"/>
+  <path d="M64 14 C88 14 100 36 100 62 C100 90 88 110 64 110 C40 110 28 90 28 62 C28 36 40 14 64 14 Z" fill="#45475a" stroke="#6c7086" stroke-width="3"/>
+  <path d="M64 44 C80 44 88 60 88 78 C88 96 78 104 64 104 C50 104 40 96 40 78 C40 60 48 44 64 44 Z" fill="#f0f3ff"/>
+  <circle cx="53" cy="38" r="8" fill="#f0f3ff"/>
+  <circle cx="75" cy="38" r="8" fill="#f0f3ff"/>
+  <circle cx="55" cy="39" r="4" fill="#11111b"/>
+  <circle cx="73" cy="39" r="4" fill="#11111b"/>
+  <path d="M54 50 Q64 44 74 50 Q64 61 54 50 Z" fill="#f9e2af" stroke="#fab387" stroke-width="2" stroke-linejoin="round"/>
+</svg>

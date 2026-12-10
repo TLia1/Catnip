@@ -1,0 +1,68 @@
+# The menu catnip-preview shows unless given another file with
+# --fixtures. The golden images are drawn from it: changing it means
+# blessing them again (CATNIP_BLESS=1 cargo test -p catnip-preview).
+
+default = "arch"             # the entry the countdown boots, by id
+timeout = 5                  # seconds; 0: no countdown
+firmware_vendor = "EDK II"
+secure_boot = "disabled"
+# Shown in the theme's banner and problem list.
+problems = ["catnip.toml:12:1: unknown key `boot.timout`; did you mean `timeout`?"]
+
+[[entry]]
+id = "arch"
+title = "Arch Linux"
+subtitle = "6.12.10-arch1-1"
+os = ["arch"]
+kind = "linux"               # linux | uki | efi | firmware-setup | reboot | shutdown
+path = "/vmlinuz-linux"
+cmdline = "root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00d rw quiet"
+
+[[entry]]
+id = "arch-fallback"
+title = "Arch Linux (fallback initramfs)"
+parent = "arch"
+os = ["arch"]
+kind = "linux"
+path = "/vmlinuz-linux"
+cmdline = "root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00d rw"
+
+[[entry]]
+id = "fedora.efi"
+title = "Fedora Linux 41 (Workstation Edition)"
+subtitle = "6.11.4-301.fc41"
+os = ["fedora"]
+kind = "uki"
+path = "/EFI/Linux/fedora.efi"
+cmdline = "(rhgb quiet)"
+
+[[entry]]
+id = "auto-windows"
+title = "Windows Boot Manager"
+os = ["windows"]
+kind = "efi"
+path = "/EFI/Microsoft/Boot/bootmgfw.efi"
+
+[[entry]]
+id = "old"
+title = "Arch Linux 6.11 (old kernel)"
+os = ["arch"]
+kind = "linux"
+path = "/vmlinuz-linux-6.11"
+cmdline = "quiet"
+tries_left = 0
+
+[[entry]]
+id = "firmware"
+title = "Firmware setup"
+kind = "firmware-setup"
+
+[[entry]]
+id = "reboot"
+title = "Reboot"
+kind = "reboot"
+
+[[entry]]
+id = "shutdown"
+title = "Shut down"
+kind = "shutdown"

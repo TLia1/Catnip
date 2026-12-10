@@ -1,0 +1,112 @@
+# Catnip's built-in theme: a GRUB-like list. Compiled into catnipx64.efi,
+# so it works with nothing on the ESP; a copy in
+# /EFI/catnip/themes/default-list/ replaces it. Every theme starts from this
+# file's palette, background and fonts (DESIGN.md, Theme engine).
+
+[theme]
+name = "Default list"
+format = 1
+
+[palette]
+bg = "#11111b"
+bg_top = "#1e1e2e"
+surface = "#181825e0"      # panels: the list, the editor, dialogs
+border = "#313244"
+text = "#cdd6f4"
+strong = "#f0f3ff"         # titles and typed text
+muted = "#7f849c"
+accent = "#89b4fa"         # the selection
+on_accent = "#11111b"      # text on the selection
+name = "#94e2d5"           # parameter names in the editor
+warning = "#f9e2af"
+error = "#f38ba8"
+good = "#a6e3a1"           # preset chips that are on
+
+[background]
+color = { linear = ["$bg_top", "$bg"], angle = 90 }
+
+# The editor, the log and the problem list use `mono`; the error dialog
+# `title`, `body` and `small`.
+[fonts]
+body = { file = "@sans", size = 17 }
+bold = { file = "@sans-bold", size = 17 }
+title = { file = "@sans-bold", size = 26 }
+small = { file = "@sans", size = 14 }
+mono = { file = "@mono", size = 15 }
+
+# The header: the logo, the name and the version.
+[[widget]]
+type = "image"
+file = "@logo"
+anchor = "top-left"
+offset = [48, 48]
+size = [40, 40]
+
+[[widget]]
+type = "label"
+text = "Catnip"
+font = "title"
+color = "$strong"
+anchor = "top-left"
+offset = [102, 48]
+size = ["auto", 40]
+
+[[widget]]
+type = "label"
+text = "{catnip.version}"
+font = "small"
+color = "$muted"
+anchor = "top-left"
+offset = [200, 48]
+size = ["auto", 48]
+
+# Problems with the configuration, the entries or the theme.
+[[widget]]
+type = "message"
+anchor = "top"
+offset = [0, 106]
+size = ["100% - 96", 40]
+
+[[widget]]
+type = "menu"
+source = "entries"         # and the tools, after a line: no menu shows them apart
+style = "list"
+anchor = "center"
+offset = [0, -10]
+size = [760, "auto"]
+max_width = "100% - 96"
+max_height = "100% - 330"
+background = "$surface"
+border = { width = 1, color = "$border", radius = 14 }
+padding = 8
+[widget.item]
+height = 44
+icon_size = 0
+padding = 16
+indent = 26
+[widget.item.selected]
+background = "$accent"
+text = "$on_accent"
+subtitle = "$on_accent/70"
+font = "bold"
+border = { radius = 10 }
+
+# What the selected entry boots.
+[[widget]]
+type = "details"
+anchor = "bottom"
+offset = [0, -110]
+size = [760, "auto"]
+max_width = "100% - 96"
+
+[[widget]]
+type = "countdown"
+anchor = "bottom"
+offset = [0, -80]
+size = ["100% - 96", "auto"]
+
+[[widget]]
+type = "hints"
+anchor = "bottom"
+offset = [0, -48]
+size = ["100% - 96", "auto"]

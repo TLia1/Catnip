@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Reboot: an arrow going round. Catnip's own drawing (README.md). -->
+  <path d="M86.5 36.3 A36 36 0 1 1 41.5 36.3" fill="none" stroke="#89b4fa" stroke-width="11" stroke-linecap="round"/>
+  <path d="M26 22 L52 26 L38 48 Z" fill="#89b4fa" stroke="#89b4fa" stroke-width="6" stroke-linejoin="round"/>
+</svg>

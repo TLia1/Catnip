@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Firmware setup: sliders. Catnip's own drawing (README.md). -->
+  <g stroke="#6c7086" stroke-width="7" stroke-linecap="round">
+    <path d="M36 24 V104"/><path d="M64 24 V104"/><path d="M92 24 V104"/>
+  </g>
+  <g fill="#f9e2af" stroke="#11111b" stroke-width="4">
+    <circle cx="36" cy="80" r="13"/><circle cx="64" cy="44" r="13"/><circle cx="92" cy="70" r="13"/>
+  </g>
+</svg>

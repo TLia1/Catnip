@@ -64,6 +64,18 @@ pub enum EditorEvent {
     Cancelled,
 }
 
+/// Where each arrow key moves the selection from one entry, as the
+/// graphical UI laid the entries out: a grid moves in two dimensions, and
+/// from the last row of one menu down into another (DESIGN.md, Menu styles
+/// in code). `None` stays put.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Neighbours {
+    pub up: Option<usize>,
+    pub down: Option<usize>,
+    pub left: Option<usize>,
+    pub right: Option<usize>,
+}
+
 /// The answer to a key or a tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Update {
@@ -115,6 +127,11 @@ pub struct Menu {
     default: Option<usize>,
     /// Milliseconds left before the default boots; `None` once stopped.
     countdown_ms: Option<u64>,
+    /// What the countdown started from, for a countdown bar.
+    timeout_ms: u64,
+    /// Where the arrows go, per entry, once the graphical UI has laid the
+    /// entries out; without it, Up and Down step through the list.
+    neighbours: Option<Vec<Neighbours>>,
     view: View,
     bindings: Bindings,
     problems: Vec<Problem>,
@@ -182,6 +199,8 @@ impl Menu {
         Self {
             selected: default.unwrap_or(0),
             countdown_ms: default.and(options.timeout_ms),
+            timeout_ms: options.timeout_ms.unwrap_or(0),
+            neighbours: None,
             default,
             entries,
             view: View::Menu,
@@ -273,6 +292,33 @@ impl Menu {
     #[must_use]
     pub fn banner(&self) -> Option<(Severity, String)> {
         diag::banner(&self.problems, self.safe_mode)
+    }
+
+    /// Adds problems found after the menu was made: the theme's, which the
+    /// graphical UI loads only when it first shows.
+    pub fn add_problems(&mut self, problems: impl IntoIterator<Item = Problem>) {
+        self.problems.extend(problems);
+    }
+
+    /// Where the arrow keys lead from each entry, one [`Neighbours`] per
+    /// entry, or `None` to step through the entries in order. A table of
+    /// the wrong length is ignored.
+    pub fn set_neighbours(&mut self, neighbours: Option<Vec<Neighbours>>) {
+        self.neighbours = neighbours.filter(|table| table.len() == self.entries.len());
+    }
+
+    /// Whether Left and Right move the selection too (a grid), which the
+    /// hints say.
+    #[must_use]
+    pub fn moves_sideways(&self) -> bool {
+        self.neighbours.as_ref().is_some_and(|table| table.iter().any(|n| n.left.is_some() || n.right.is_some()))
+    }
+
+    /// Milliseconds left on the countdown and what it started from, or
+    /// `None` once it has stopped: a countdown bar's length.
+    #[must_use]
+    pub fn countdown_progress(&self) -> Option<(u64, u64)> {
+        self.countdown_ms.map(|left| (left, self.timeout_ms.max(left)))
     }
 
     /// Whole seconds left on the countdown, rounded up, or `None` once it
@@ -373,7 +419,20 @@ impl Menu {
 
     fn menu_key(&mut self, key: Key, update: &mut Update) {
         let last = self.entries.len().saturating_sub(1);
+        let neighbour = self.neighbours.as_ref().and_then(|table| table.get(self.selected)).copied();
         match key {
+            Key::Up | Key::Down | Key::Left | Key::Right if neighbour.is_some() => {
+                let n = neighbour.unwrap_or_default();
+                let to = match key {
+                    Key::Up => n.up,
+                    Key::Down => n.down,
+                    Key::Left => n.left,
+                    _ => n.right,
+                };
+                if let Some(to) = to {
+                    self.select(to, update);
+                }
+            }
             Key::Up => self.select(self.selected.saturating_sub(1), update),
             Key::Down => self.select((self.selected + 1).min(last), update),
             Key::Home | Key::PageUp => self.select(0, update),
@@ -636,6 +695,50 @@ mod tests {
         assert_eq!(menu.on_key(Key::Down).redraw.selection, None);
         assert_eq!(menu.on_key(Key::Home).redraw.selection, Some((3, 0)));
         assert_eq!(menu.selected_entry().map(|e| e.id.as_str()), Some("arch"));
+    }
+
+    #[test]
+    fn arrows_follow_the_layout() {
+        let mut menu = menu();
+        // Two tiles side by side over the two tools.
+        let n = |up, down, left, right| Neighbours { up, down, left, right };
+        menu.set_neighbours(Some(vec![
+            n(None, Some(2), None, Some(1)),
+            n(None, Some(3), Some(0), None),
+            n(Some(0), None, None, Some(3)),
+            n(Some(1), None, Some(2), None),
+        ]));
+        assert!(menu.moves_sideways());
+        assert_eq!(menu.on_key(Key::Right).redraw.selection, Some((0, 1)));
+        assert_eq!(menu.on_key(Key::Right).redraw.selection, None);
+        assert_eq!(menu.on_key(Key::Down).redraw.selection, Some((1, 3)));
+        assert_eq!(menu.on_key(Key::Left).redraw.selection, Some((3, 2)));
+        assert_eq!(menu.on_key(Key::Up).redraw.selection, Some((2, 0)));
+        // Home and End still go to the ends.
+        assert_eq!(menu.on_key(Key::End).redraw.selection, Some((0, 3)));
+        // A table that does not fit the entries is ignored.
+        menu.set_neighbours(Some(vec![Neighbours::default()]));
+        assert!(!menu.moves_sideways());
+        assert_eq!(menu.on_key(Key::Up).redraw.selection, Some((3, 2)));
+        assert_eq!(menu.on_key(Key::Left), Update::default());
+    }
+
+    #[test]
+    fn countdown_progress() {
+        let mut menu = menu();
+        assert_eq!(menu.countdown_progress(), Some((5000, 5000)));
+        menu.on_tick(1500);
+        assert_eq!(menu.countdown_progress(), Some((3500, 5000)));
+        menu.on_key(Key::Escape);
+        assert_eq!(menu.countdown_progress(), None);
+    }
+
+    #[test]
+    fn problems_found_later() {
+        let mut menu = menu();
+        assert_eq!(menu.banner(), None);
+        menu.add_problems([Problem::warning("themes/x/theme.toml", Some(Pos::new(3, 1)), "unknown key `y`")]);
+        assert_eq!(menu.banner().unwrap().1, "themes/x/theme.toml:3:1: unknown key `y`");
     }
 
     #[test]
