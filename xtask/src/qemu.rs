@@ -10,10 +10,15 @@ use crate::Arch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
-    /// QEMU's own window (GTK or SDL), plus serial on the terminal.
+    /// QEMU's own window (GTK or SDL), plus serial on the terminal. The
+    /// menu shows in graphics.
     Window,
-    /// Serial on the terminal only.
+    /// No window and no display adapter (`-vga none`): the firmware has no
+    /// GOP, so the menu shows in text, on the terminal through serial.
     Headless,
+    /// A display adapter but no window (`-display none`): the menu in
+    /// graphics, for the tests to read back with QMP `screendump`.
+    Offscreen,
 }
 
 impl Display {
@@ -91,8 +96,14 @@ impl Qemu {
         // No NIC: otherwise OVMF tries PXE and HTTP boot before giving up.
         cmd.args(["-nic", "none"]);
         cmd.args(["-serial", "stdio"]);
-        if self.display == Display::Headless {
-            cmd.args(["-display", "none"]);
+        match self.display {
+            Display::Window => {}
+            Display::Headless => {
+                cmd.args(["-display", "none", "-vga", "none"]);
+            }
+            Display::Offscreen => {
+                cmd.args(["-display", "none"]);
+            }
         }
         cmd.args(&self.extra);
         eprintln!("xtask: {}", render(&cmd));
@@ -117,7 +128,7 @@ fn find_ovmf() -> Result<(PathBuf, PathBuf)> {
     )
 }
 
-fn kvm_available() -> bool {
+pub fn kvm_available() -> bool {
     std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok()
 }
 

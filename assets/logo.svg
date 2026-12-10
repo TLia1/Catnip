@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!--
+    Catnip's logo: a blissful cat with a catnip sprout, in the default
+    theme's palette. Drawn on a 128 grid; strokes stay 4 units or wider so
+    the face still reads at 40 px, the size of the menu's header at 1x.
+    logo.png is rendered from this file:
+      rsvg-convert -w 128 -h 128 assets/logo.svg -o assets/logo.png
+  -->
+  <title>Catnip</title>
+  <defs>
+    <linearGradient id="fur" x1="0" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#dcc2ff"/>
+      <stop offset="1" stop-color="#a684f0"/>
+    </linearGradient>
+    <linearGradient id="leaf" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#b9f0ae"/>
+      <stop offset="1" stop-color="#74c98a"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Head and ears, one outline. -->
+  <path fill="url(#fur)" d="
+    M 64 114
+    C 33 114, 10 100, 10 77
+    C 10 64, 13 55, 17 48
+    L 19 24
+    C 19.5 15.5, 26 12.5, 32 17
+    L 45.5 28.5
+    C 48.5 30.5, 51.5 30.3, 55 29.8
+    C 58 29.4, 61 29.3, 64 29.3
+    C 67 29.3, 70 29.4, 73 29.8
+    C 76.5 30.3, 79.5 30.5, 82.5 28.5
+    L 96 17
+    C 102 12.5, 108.5 15.5, 109 24
+    L 111 48
+    C 115 55, 118 64, 118 77
+    C 118 100, 95 114, 64 114
+    Z"/>
+
+  <!-- Inner ears: triangles rounded by a stroke of their own colour. -->
+  <g fill="#f5c2e7" stroke="#f5c2e7" stroke-width="6" stroke-linejoin="round" opacity="0.75">
+    <path d="M 24.5 44 L 25.5 26 L 41 35.5 Z"/>
+    <path d="M 103.5 44 L 102.5 26 L 87 35.5 Z"/>
+  </g>
+
+  <!-- Cheeks. -->
+  <g fill="#f38ba8" opacity="0.32">
+    <ellipse cx="29" cy="88" rx="9" ry="5.5"/>
+    <ellipse cx="99" cy="88" rx="9" ry="5.5"/>
+  </g>
+
+  <!-- Closed, happy eyes; nose; mouth. -->
+  <g fill="none" stroke="#1e1e2e" stroke-width="7" stroke-linecap="round">
+    <path d="M 34 76 Q 43 64 52 76"/>
+    <path d="M 76 76 Q 85 64 94 76"/>
+  </g>
+  <path d="M 59 83 L 69 83 L 64 88.5 Z" fill="#1e1e2e" stroke="#1e1e2e" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M 55 92 Q 59.5 97 64 91 Q 68.5 97 73 92" fill="none" stroke="#1e1e2e" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- The sprout: a stem and two leaves, each drawn from its base along +x. -->
+  <path d="M 64 31 C 63.5 25, 64 20, 66.5 15.5" fill="none" stroke="#7fcf8a" stroke-width="5" stroke-linecap="round"/>
+  <g fill="url(#leaf)">
+    <path transform="translate(66 16) rotate(-158)" d="M 0 0 C 6 -10, 16.8 -9, 24 0 C 16.8 9, 6 10, 0 0 Z"/>
+    <path transform="translate(66 16) rotate(-28)" d="M 0 0 C 7 -11.5, 19.6 -10.35, 28 0 C 19.6 10.35, 7 11.5, 0 0 Z"/>
+  </g>
+</svg>

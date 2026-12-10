@@ -1,0 +1,19 @@
+# minipng 1.0.0 (https://github.com/pommicket/minipng), 0BSD, with one fix
+# of Catnip's: see ../README.md. Used through `[patch.crates-io]`.
+[package]
+edition = "2024"
+name = "minipng"
+version = "1.0.0"
+description = "Tiny PNG decoder with no dependencies"
+readme = "README.md"
+license = "0BSD"
+repository = "https://github.com/pommicket/minipng"
+publish = false
+
+[features]
+adler = []
+default = []
+
+[lib]
+name = "minipng"
+path = "src/lib.rs"

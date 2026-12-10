@@ -31,6 +31,7 @@ pub mod menu;
 pub mod osrel;
 pub mod params;
 pub mod pe;
+pub mod present;
 pub mod text;
 pub mod toml;
 pub mod version;

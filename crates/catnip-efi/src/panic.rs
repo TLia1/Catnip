@@ -32,6 +32,10 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     logger::test_event("panic");
 
     screen::with(|out| {
+        // A clean screen: in graphics mode the console's cursor could be
+        // anywhere on the canvas.
+        let _ = out.set_color(Color::LightGray, Color::Black);
+        let _ = out.clear();
         let _ = out.set_color(Color::White, Color::Red);
         let _ = write!(out, "\n  Catnip crashed: {message}\n  at {file}:{line}\n");
         let _ = out.set_color(Color::LightGray, Color::Black);

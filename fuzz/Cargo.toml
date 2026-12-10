@@ -1,5 +1,5 @@
-# Fuzz targets for catnip-core's parsers: everything that reads files an
-# attacker can write on the ESP. Run them with `cargo xtask fuzz`, which
+# Fuzz targets for catnip-core's and catnip-ui's parsers: everything that
+# reads files an attacker can write on the ESP. Run them with `cargo xtask fuzz`, which
 # needs a nightly toolchain and `cargo install cargo-fuzz`.
 #
 # A workspace of its own, outside the main one, so the pinned stable
@@ -17,8 +17,13 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 catnip-core = { path = "../crates/catnip-core" }
+catnip-ui = { path = "../crates/catnip-ui" }
 
 [workspace]
+
+# As in the main workspace: third_party/README.md.
+[patch.crates-io]
+minipng = { path = "../third_party/minipng" }
 
 [[bin]]
 name = "toml"
@@ -79,6 +84,20 @@ bench = false
 [[bin]]
 name = "editor"
 path = "fuzz_targets/editor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image"
+path = "fuzz_targets/image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "font"
+path = "fuzz_targets/font.rs"
 test = false
 doc = false
 bench = false

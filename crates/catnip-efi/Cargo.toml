@@ -18,6 +18,7 @@ bench = false
 
 [target.'cfg(target_os = "uefi")'.dependencies]
 catnip-core.workspace = true
+catnip-ui = { path = "../catnip-ui" }
 log.workspace = true
 uefi = { version = "0.42.0", default-features = false, features = ["alloc", "global_allocator"] }
 # Raw protocol layouts for the protocols Catnip implements itself (LoadFile2).

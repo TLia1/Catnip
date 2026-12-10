@@ -2,13 +2,17 @@
 //! crates for every UEFI target, and QEMU boot tests driven over serial.
 //!
 //! Each disk carries a `catnip.toml` with `debug.test_events`, so Catnip
-//! prints `CATNIP:EVENT …` lines on serial (`problem`, `ready`, `key`,
-//! `select`, `editor`, `editor-warnings`, `editor-cancel`, `boot`,
-//! `boot-failed`); the tests wait for them and type keys back through the
-//! serial console, where OVMF's terminal driver turns VT100 sequences and
-//! control codes into key presses. Copies of Catnip stand in for Windows, a
-//! UKI and a kernel: chainloading one starts another Catnip, whose `ready`
-//! event says where it was loaded from and with which options.
+//! prints `CATNIP:EVENT …` lines on serial (`problem`, `ready`, `display`,
+//! `frame`, `key`, `select`, `editor`, `editor-warnings`, `editor-cancel`,
+//! `boot`, `boot-failed`); the tests wait for them and type keys back
+//! through the serial console, where OVMF's terminal driver turns VT100
+//! sequences and control codes into key presses. Copies of Catnip stand in
+//! for Windows, a UKI and a kernel: chainloading one starts another Catnip,
+//! whose `ready` event says where it was loaded from and with which options.
+//!
+//! The menu and Linux tests run with a display adapter, so the menu is in
+//! graphics; the safe-mode and editor tests without one (`-vga none`), so
+//! it is in text.
 //!
 //! - **Menu**: manual entries (one a sub-entry with a hotkey), BLS entries
 //!   (one deduplicated, one out of tries, one broken), a UKI, an entry on an
@@ -19,12 +23,21 @@
 //!   an EFI image fails to load and shows the error dialog; then the UKI
 //!   (with an edited command line), the XBOOTLDR entry (after an edit
 //!   thrown away with Esc) and "Windows" are chainloaded in turn, and the
-//!   last Catnip shuts the machine down.
+//!   last Catnip shuts the machine down. The display is set to the mode
+//!   `display.resolution` names.
+//! - **Graphics**, M4's gate, on a release build: at the display's native
+//!   size (1920x1080, then 2560x1600 with a 1.5 scale), the first frame
+//!   comes within 300 ms of Catnip starting, and at 1920x1080 every key's
+//!   frame within 16 ms (checked with KVM; under TCG, and for 2560x1600's
+//!   full-screen redraws, the times are reported). QMP `screendump` checks
+//!   the frame: its size, the background, and the selection moving down a
+//!   row on Down.
 //! - **Safe mode**: a `catnip.toml` with a syntax error still gets its
 //!   `[debug]` settings, reports the error with line and column, and the
 //!   discovered default boots when the countdown ends.
 //! - **Linux** (when a kernel is found): a hidden menu boots the BLS entry
-//!   chosen by a `default` glob without a key press; the kernel's test
+//!   chosen by a `default` glob without a key press, and without setting up
+//!   graphics; the kernel's test
 //!   `/init` prints the command line (from two `options` lines) and both
 //!   initrds' markers, then powers off.
 //! - **Editor** (when a kernel is found), M3's gate: an entry whose
@@ -33,6 +46,7 @@
 //!   the kernel boots with the fixed line.
 
 use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ExitCode, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -66,34 +80,65 @@ const CTRL_P: &[u8] = b"\x10";
 const CTRL_U: &[u8] = b"\x15";
 const CTRL_W: &[u8] = b"\x17";
 
+/// DESIGN.md, Performance targets.
+const FIRST_FRAME_US: u64 = 300_000;
+const KEY_FRAME_US: u64 = 16_000;
+const MAX_EFI_SIZE: u64 = 2 * 1024 * 1024;
+
 /// What every test configuration starts with.
 const DEBUG: &str = "[debug]\nserial = true\ntest_events = true\n";
 const CONFIG_PATH: &str = "EFI/catnip/catnip.toml";
 
+/// The QEMU tests, by the names `cargo xtask test NAME…` takes.
+const QEMU_TESTS: &[&str] = &["menu", "safe-mode", "graphics", "linux", "editor"];
+
 pub fn run(args: &TestArgs) -> Result<ExitCode> {
-    cargo(&["test", "--workspace"])?;
-    for arch in [Arch::X86_64, Arch::Aarch64] {
-        // Catches a stray `std` import in the crates that must stay no_std.
-        cargo(&["build", "-p", "catnip-core", "-p", "catnip-ui", "--target", arch.triple()])?;
+    for name in &args.tests {
+        if !QEMU_TESTS.contains(&name.as_str()) {
+            bail!("no QEMU test `{name}`; there are: {}", QEMU_TESTS.join(", "));
+        }
+    }
+    // Naming tests skips everything else.
+    let all = args.tests.is_empty();
+    let wanted = |name: &str| all || args.tests.iter().any(|t| t == name);
+    if all {
+        cargo(&["test", "--workspace"])?;
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            // Catches a stray `std` import in the crates that must stay no_std.
+            cargo(&["build", "-p", "catnip-core", "-p", "catnip-ui", "--target", arch.triple()])?;
+        }
     }
     if args.no_qemu {
         eprintln!("xtask: skipping the QEMU tests (--no-qemu)");
-    } else {
-        let build_args = BuildArgs { release: false, arch: Arch::X86_64 };
-        let efi = build::build(&build_args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let build_args = BuildArgs { release: false, arch: Arch::X86_64 };
+    let efi = build::build(&build_args)?;
+    if wanted("menu") {
         menu_test(&efi).context("QEMU menu test")?;
+    }
+    if wanted("safe-mode") {
         safe_mode_test(&efi).context("QEMU safe-mode test")?;
+    }
+    if wanted("graphics") {
+        graphics_test().context("QEMU graphics test")?;
+    }
+    if wanted("linux") || wanted("editor") {
         match linux::find_kernel() {
             Some(kernel) => {
-                linux_test(&efi, &kernel, &build_args).context("QEMU Linux boot test")?;
-                editor_test(&efi, &kernel, &build_args).context("QEMU editor test")?;
+                if wanted("linux") {
+                    linux_test(&efi, &kernel, &build_args).context("QEMU Linux boot test")?;
+                }
+                if wanted("editor") {
+                    editor_test(&efi, &kernel, &build_args).context("QEMU editor test")?;
+                }
             }
             None => eprintln!(
                 "xtask: skipping the Linux boot and editor tests: no readable kernel found (set CATNIP_TEST_KERNEL to one)"
             ),
         }
     }
-    eprintln!("xtask: all tests passed");
+    eprintln!("xtask: {} passed", if all { "all tests" } else { "the tests named" });
     Ok(ExitCode::SUCCESS)
 }
 
@@ -101,6 +146,9 @@ const MENU_CONFIG: &str = r#"
 [boot]
 timeout = -1
 default = "broken"
+
+[display]
+resolution = "1024x768"
 
 [discovery]
 hide = ["auto-efi-*shell*"]
@@ -156,7 +204,7 @@ fn menu_test(efi: &Path) -> Result<()> {
         (CONFIG_PATH, format!("{DEBUG}[boot]\ntimeout = -1\n").as_bytes()),
     ]);
     let disk = image::write_disk_image(efi, "disk-menu.img", &esp, Some(&xbootldr))?;
-    let mut vm = Vm::start(&disk)?;
+    let mut vm = Vm::start(&disk, qemu::Display::Offscreen)?;
 
     vm.expect("CATNIP:EVENT problem warning /loader/entries/notes.conf: has no `linux`", READY_TIMEOUT)?;
     let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
@@ -170,6 +218,7 @@ fn menu_test(efi: &Path) -> Result<()> {
             "default=broken",
         ],
     )?;
+    vm.expect("CATNIP:EVENT display graphics 1024x768", STEP_TIMEOUT)?;
 
     eprintln!("xtask: menu: editing the broken entry: a typo, Tab completion, a chip, the kernel path");
     vm.send(b"e")?;
@@ -270,13 +319,14 @@ fn safe_mode_test(efi: &Path) -> Result<()> {
     let mut esp = image::catnip_files(efi, Arch::X86_64)?;
     esp.extend(files(&[(CONFIG_PATH, config.as_bytes()), ("EFI/Microsoft/Boot/bootmgfw.efi", &catnip)]));
     let disk = image::write_disk_image(efi, "disk-safe-mode.img", &esp, None)?;
-    let mut vm = Vm::start(&disk)?;
+    let mut vm = Vm::start(&disk, qemu::Display::Headless)?;
 
     let problem = vm.expect("CATNIP:EVENT problem", READY_TIMEOUT)?;
     expect_in(&problem, &[&format!("problem error catnip.toml:{bad_line}:")])?;
     let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
     // Built-in defaults: no manual entry, a 5 s countdown to the first entry.
     expect_in(&ready, &["config=safe-mode", "entries=auto-windows,", "default=auto-windows"])?;
+    vm.expect("CATNIP:EVENT display text", STEP_TIMEOUT)?;
     eprintln!("xtask: safe mode: waiting for the countdown");
     vm.expect("CATNIP:EVENT boot id=auto-windows", STEP_TIMEOUT)?;
     vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
@@ -311,12 +361,16 @@ fn linux_test(efi: &Path, kernel: &Path, build_args: &BuildArgs) -> Result<()> {
         ("loader/entries/aaa.conf", b"sort-key aaa\nlinux /vmlinuz-missing\n"),
     ]));
     let disk = image::write_disk_image(efi, "disk-linux.img", &esp, None)?;
-    let mut vm = Vm::start(&disk)?;
+    let mut vm = Vm::start(&disk, qemu::Display::Offscreen)?;
 
     let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
     expect_in(&ready, &["config=ok", "entries=aaa,arch,", "default=arch"])?;
-    // The menu is hidden: no key, and Catnip boots the default by itself.
+    // The menu is hidden: no key, and Catnip boots the default by itself,
+    // without setting up a display it would not use.
     vm.expect("CATNIP:EVENT boot id=arch", STEP_TIMEOUT)?;
+    if vm.saw("CATNIP:EVENT display") {
+        bail!("the hidden menu set up the display before booting\n{}", vm.tail());
+    }
 
     let cmdline = options.join(" ");
     let got = vm.expect("CATNIP-INIT cmdline=", LINUX_TIMEOUT)?;
@@ -357,10 +411,11 @@ fn editor_test(efi: &Path, kernel: &Path, build_args: &BuildArgs) -> Result<()> 
     esp.extend(linux.files);
     esp.extend(files(&[(CONFIG_PATH, config.as_bytes())]));
     let disk = image::write_disk_image(efi, "disk-editor.img", &esp, None)?;
-    let mut vm = Vm::start(&disk)?;
+    let mut vm = Vm::start(&disk, qemu::Display::Headless)?;
 
     let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
     expect_in(&ready, &["config=ok", "entries=arch,", "default=arch"])?;
+    vm.expect("CATNIP:EVENT display text", STEP_TIMEOUT)?;
     vm.send(b"e")?;
     vm.expect(&format!("CATNIP:EVENT editor id=arch line={broken}"), STEP_TIMEOUT)?;
     vm.expect(
@@ -394,6 +449,286 @@ fn editor_test(efi: &Path, kernel: &Path, build_args: &BuildArgs) -> Result<()> 
     Ok(())
 }
 
+const GRAPHICS_CONFIG: &str = r#"
+[boot]
+timeout = -1
+
+[[entry]]
+id = "linux"
+title = "Arch Linux"
+kernel = "/EFI/catnip/catnipx64.efi"
+options = "quiet"
+"#;
+
+/// Theme colours the screenshots are checked against (catnip-ui's
+/// default list theme).
+const BACKGROUND_TOP: [u8; 3] = [0x1e, 0x1e, 0x2e];
+const BACKGROUND: [u8; 3] = [0x11, 0x11, 0x1b];
+const ACCENT: [u8; 3] = [0x89, 0xb4, 0xfa];
+
+/// M4's gate: the release build's first frame within 300 ms at the
+/// display's native size, every key's frame within 16 ms, and a frame that
+/// looks like the menu.
+fn graphics_test() -> Result<()> {
+    let efi = build::build(&BuildArgs { release: true, arch: Arch::X86_64 })?;
+    let size = std::fs::metadata(&efi)?.len();
+    if size > MAX_EFI_SIZE {
+        bail!("{} is {} KiB, over the {} KiB budget", efi.display(), size / 1024, MAX_EFI_SIZE / 1024);
+    }
+    let catnip = std::fs::read(&efi)?;
+    let mut esp = image::catnip_files(&efi, Arch::X86_64)?;
+    esp.extend(files(&[
+        (CONFIG_PATH, format!("{DEBUG}{GRAPHICS_CONFIG}").as_bytes()),
+        ("EFI/Microsoft/Boot/bootmgfw.efi", &catnip),
+    ]));
+    let disk = image::write_disk_image(&efi, "disk-graphics.img", &esp, None)?;
+    let kvm = qemu::kvm_available();
+    if !kvm {
+        eprintln!("xtask: graphics: no KVM; frame times are reported, not checked");
+    }
+    for (width, height) in [(1920, 1080), (2560, 1600)] {
+        graphics_at(&disk, width, height, kvm).with_context(|| format!("at {width}x{height}"))?;
+    }
+    eprintln!("xtask: graphics: the first frame within 300 ms at native size, key frames within 16 ms at 1920x1080");
+    Ok(())
+}
+
+fn graphics_at(disk: &Path, width: usize, height: usize, kvm: bool) -> Result<()> {
+    // A full-screen redraw costs a few passes over every pixel; past 1080p
+    // that nears the budget inside a VM, where host load shows too.
+    let check_keys = kvm && width * height <= 1920 * 1080;
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    // QEMU's VGA reports this size as the display's preferred one; OVMF
+    // starts in it.
+    let extra = [
+        "-vga".to_owned(),
+        "none".to_owned(),
+        "-device".to_owned(),
+        format!("VGA,xres={width},yres={height}"),
+        "-qmp".to_owned(),
+        format!("tcp:127.0.0.1:{port},server=on,wait=off"),
+    ];
+    let mut vm = Vm::start_with(disk, qemu::Display::Offscreen, &extra)?;
+    let mut qmp = Qmp::connect(port)?;
+    let shot = disk.with_file_name(format!("screen-{width}x{height}.ppm"));
+
+    vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    vm.expect(&format!("CATNIP:EVENT display graphics {width}x{height}"), STEP_TIMEOUT)?;
+    let first = number_after(&vm.expect("CATNIP:EVENT frame first us=", STEP_TIMEOUT)?, "us=")?;
+    eprintln!("xtask: graphics: {width}x{height}: first frame {} ms after Catnip started", first / 1000);
+    if kvm && first > FIRST_FRAME_US {
+        bail!("the first frame took {} ms, over {} ms", first / 1000, FIRST_FRAME_US / 1000);
+    }
+
+    // Each key's frame: the selection moving, the editor opening, an edit,
+    // the edit thrown away, the log and back. Timed before any screenshot:
+    // a screendump makes QEMU track writes to video memory again, and the
+    // next full frame then pays a fault on every page of it.
+    let mut times = Vec::new();
+    let mut press = |vm: &mut Vm, keys: &[u8]| -> Result<()> {
+        vm.send(keys)?;
+        let key = vm.expect("CATNIP:EVENT key ", STEP_TIMEOUT)?;
+        let key = key.split_once("CATNIP:EVENT key ").map_or("?", |(_, k)| k.trim()).to_owned();
+        let us = number_after(&vm.expect("CATNIP:EVENT frame us=", STEP_TIMEOUT)?, "us=")?;
+        times.push(format!("{key} {:.1}", us as f64 / 1000.0));
+        if check_keys && us > KEY_FRAME_US {
+            bail!("the frame after {key} took {us} us, over {KEY_FRAME_US} us\n{}", vm.tail());
+        }
+        Ok(())
+    };
+    press(&mut vm, DOWN)?;
+    press(&mut vm, UP)?;
+    press(&mut vm, b"e")?;
+    for c in b" nomodset" {
+        press(&mut vm, &[*c])?;
+    }
+    press(&mut vm, ESC)?; // with an edit on screen, the first Esc asks
+    press(&mut vm, ESC)?;
+    // Printed before the frame event `press` waited for.
+    if !vm.saw("CATNIP:EVENT editor-cancel id=linux") {
+        bail!("the second Esc did not close the editor\n{}", vm.tail());
+    }
+    press(&mut vm, b"l")?;
+    press(&mut vm, ESC)?;
+    eprintln!("xtask: graphics: {width}x{height}: key to frame, ms: {}", times.join(", "));
+
+    // Back on the menu, as it was first drawn.
+    let screen = qmp.screendump(&shot)?;
+    if (screen.width, screen.height) != (width, height) {
+        bail!("the screen is {}x{}, not {width}x{height}", screen.width, screen.height);
+    }
+    screen.expect_near(2, 2, BACKGROUND_TOP, "the background's top")?;
+    screen.expect_near(2, height - 3, BACKGROUND, "the background's bottom")?;
+    let before = screen.selection()?;
+    vm.send(DOWN)?;
+    vm.expect("CATNIP:EVENT frame us=", STEP_TIMEOUT)?;
+    let after = qmp.screendump(&shot)?.selection()?;
+    let pitch = after.0 - before.0;
+    if after.0 <= before.1 || pitch > 3 * (before.1 - before.0 + 1) {
+        bail!("Down moved the selection from rows {before:?} to {after:?}, not one entry down");
+    }
+
+    vm.select("shutdown")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=shutdown", STEP_TIMEOUT)?;
+    vm.expect_clean_exit()
+}
+
+/// The number after `key` in `line`.
+fn number_after(line: &str, key: &str) -> Result<u64> {
+    let rest = line.split_once(key).map(|(_, r)| r).with_context(|| format!("no `{key}` in: {line}"))?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().with_context(|| format!("no number after `{key}` in: {line}"))
+}
+
+/// A QEMU Machine Protocol connection, for screenshots.
+struct Qmp {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+}
+
+impl Qmp {
+    fn connect(port: u16) -> Result<Self> {
+        let deadline = Instant::now() + STEP_TIMEOUT;
+        let stream = loop {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(stream) => break stream,
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(e).context("connecting to QEMU's QMP socket"),
+            }
+        };
+        stream.set_read_timeout(Some(STEP_TIMEOUT))?;
+        let mut qmp = Self { reader: BufReader::new(stream.try_clone()?), writer: stream };
+        let greeting = qmp.read_line()?;
+        if !greeting.contains("\"QMP\"") {
+            bail!("not a QMP greeting: {greeting}");
+        }
+        qmp.execute(r#"{"execute": "qmp_capabilities"}"#)?;
+        Ok(qmp)
+    }
+
+    fn read_line(&mut self) -> Result<String> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line).context("reading from QMP")? == 0 {
+            bail!("QEMU closed the QMP socket");
+        }
+        Ok(line)
+    }
+
+    /// Sends `command` and waits for its reply, skipping events.
+    fn execute(&mut self, command: &str) -> Result<String> {
+        self.writer.write_all(command.as_bytes())?;
+        self.writer.write_all(b"\n")?;
+        loop {
+            let line = self.read_line()?;
+            if line.contains("\"return\"") {
+                return Ok(line);
+            }
+            if line.contains("\"error\"") {
+                bail!("QMP refused {command}: {line}");
+            }
+        }
+    }
+
+    fn screendump(&mut self, path: &Path) -> Result<Screen> {
+        let _ = std::fs::remove_file(path);
+        let path_text = path.to_str().context("a screenshot path that is not UTF-8")?;
+        self.execute(&format!(
+            r#"{{"execute": "screendump", "arguments": {{"filename": {}}}}}"#,
+            json_string(path_text)
+        ))?;
+        Screen::read_ppm(path)
+    }
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::from('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A screenshot, as QEMU's `screendump` writes it: binary PPM, RGB.
+struct Screen {
+    width: usize,
+    height: usize,
+    rgb: Vec<u8>,
+}
+
+impl Screen {
+    fn read_ppm(path: &Path) -> Result<Self> {
+        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        // "P6", width, height, maximum value, each after whitespace, then
+        // one whitespace byte and the pixels.
+        let mut fields = Vec::new();
+        let mut at = 0;
+        while fields.len() < 4 {
+            while data.get(at).is_some_and(u8::is_ascii_whitespace) {
+                at += 1;
+            }
+            let start = at;
+            while data.get(at).is_some_and(|b| !b.is_ascii_whitespace()) {
+                at += 1;
+            }
+            if start == at {
+                bail!("{}: a truncated PPM header", path.display());
+            }
+            fields.push(String::from_utf8_lossy(&data[start..at]).into_owned());
+        }
+        if fields[0] != "P6" || fields[3] != "255" {
+            bail!("{}: not an 8-bit binary PPM ({} {})", path.display(), fields[0], fields[3]);
+        }
+        let width: usize = fields[1].parse()?;
+        let height: usize = fields[2].parse()?;
+        let rgb = data.get(at + 1..).unwrap_or_default().to_vec();
+        if rgb.len() != width * height * 3 {
+            bail!("{}: {} bytes of pixels for {width}x{height}", path.display(), rgb.len());
+        }
+        Ok(Self { width, height, rgb })
+    }
+
+    fn pixel(&self, x: usize, y: usize) -> [u8; 3] {
+        let i = (y * self.width + x) * 3;
+        [self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]]
+    }
+
+    /// Fails unless the pixel at (x, y) is `want`, give or take the
+    /// gradient's dithering.
+    fn expect_near(&self, x: usize, y: usize, want: [u8; 3], what: &str) -> Result<()> {
+        let got = self.pixel(x, y);
+        if !near(got, want, 3) {
+            bail!("{what} at ({x}, {y}) is {got:02x?}, not about {want:02x?}");
+        }
+        Ok(())
+    }
+
+    /// The first and last screen rows of the selection: the one band of
+    /// rows that are mostly accent colour.
+    fn selection(&self) -> Result<(usize, usize)> {
+        let rows: Vec<usize> = (0..self.height)
+            .filter(|&y| (0..self.width).filter(|&x| near(self.pixel(x, y), ACCENT, 2)).count() > self.width / 8)
+            .collect();
+        let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+            bail!("no selection on screen");
+        };
+        if last - first + 1 != rows.len() {
+            bail!("the accent colour fills rows {rows:?}, more than one band");
+        }
+        Ok((first, last))
+    }
+}
+
+fn near(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
+    a.iter().zip(b).all(|(&a, b)| a.abs_diff(b) <= tolerance)
+}
+
 /// ESP files from borrowed paths and contents.
 fn files(list: &[(&str, &[u8])]) -> Vec<EspFile> {
     list.iter().map(|(path, data)| ((*path).to_owned(), data.to_vec())).collect()
@@ -409,7 +744,7 @@ fn expect_in(line: &str, wanted: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// A headless QEMU, its serial console on our stdin/stdout. Killed on drop
+/// A QEMU without a window, its serial console on our stdin/stdout. Killed on drop
 /// if still running, so no QEMU outlives a failed or interrupted test.
 struct Vm {
     child: Child,
@@ -419,8 +754,12 @@ struct Vm {
 }
 
 impl Vm {
-    fn start(disk: &Path) -> Result<Self> {
-        let mut cmd = qemu::Qemu::new(Arch::X86_64, disk, qemu::Display::Headless)?.command()?;
+    fn start(disk: &Path, display: qemu::Display) -> Result<Self> {
+        Self::start_with(disk, display, &[])
+    }
+
+    fn start_with(disk: &Path, display: qemu::Display, extra: &[String]) -> Result<Self> {
+        let mut cmd = qemu::Qemu::new(Arch::X86_64, disk, display)?.extra_args(extra).command()?;
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -457,6 +796,11 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// Whether a line read so far contains `needle`.
+    fn saw(&self, needle: &str) -> bool {
+        self.transcript.iter().any(|line| line.contains(needle))
     }
 
     /// Presses Down until the entry `id` is selected.

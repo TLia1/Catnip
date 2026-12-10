@@ -8,8 +8,9 @@ members = [
     "crates/catnip-preview",
     "xtask",
 ]
-# Its own workspace, built with nightly by `cargo xtask fuzz`.
-exclude = ["fuzz"]
+# Its own workspace, built with nightly by `cargo xtask fuzz`; and patched
+# copies of dependencies, which keep their own style and lints.
+exclude = ["fuzz", "third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +22,10 @@ publish = false
 [workspace.dependencies]
 catnip-core = { path = "crates/catnip-core" }
 log = { version = "0.4.35", default-features = false }
+
+# Fixes not yet released upstream: third_party/README.md.
+[patch.crates-io]
+minipng = { path = "third_party/minipng" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

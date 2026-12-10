@@ -496,7 +496,7 @@ Catnip draws everything in software into a RAM back buffer and copies only the c
 
 ### Display
 
-- At startup Catnip queries the Graphics Output Protocol (GOP) modes and picks one from `display.resolution`. `native` prefers the panel's preferred timing from `EFI_EDID_ACTIVE_PROTOCOL`, falling back to the largest mode; `keep` leaves the current mode.
+- At startup Catnip queries the Graphics Output Protocol (GOP) modes and picks one from `display.resolution`. `native` prefers the panel's preferred timing from `EFI_EDID_ACTIVE_PROTOCOL` (or `EFI_EDID_DISCOVERED_PROTOCOL`); without EDID it keeps the firmware's current mode, which firmware sets to the panel's own for its logo (OVMF uses QEMU's display size), unless that is below 800x600, and then takes the largest mode; `keep` leaves the current mode.
 - The kernel inherits this mode for `efifb`/`simpledrm`, so the native mode also gives a cleaner handoff.
 - Mode switches are slow and can flicker on real hardware: switch once, before the first frame.
 - No GOP, or a failed mode set, means text mode: the same menu model drawn with `SimpleTextOutput` in 16 colours. Every feature except images works there.
@@ -514,12 +514,13 @@ Catnip draws everything in software into a RAM back buffer and copies only the c
 1. At theme load, background and static widgets (logo, fixed labels, panels) are drawn once into a **base canvas**.
 2. Dynamic widgets (menu, countdown, clock, details) report the rectangles they dirtied after each state change.
 3. For each dirty rectangle: copy that region from base to the back buffer, redraw the dynamic widgets that intersect it, then `Blt` just that region.
-4. A selection change dirties the old and new item; the countdown dirties its own box once per second. A full-screen copy happens only on the first frame and after a theme or mode change.
+4. A selection change dirties the old and new item; the countdown dirties its own box once per second. A full-screen copy happens only on the first frame, when a full-screen view (editor, log, error dialog) opens or closes, and after a theme or mode change.
 
 ### Images
 
 - Formats: PNG first, BMP (trivial) and QOI (a small, fast decoder). JPEG can come later for wallpapers.
 - The PNG decoder must work in `no_std` + `alloc` and be fuzzed. Evaluate existing crates in M0; QOI and BMP are the fallback if none fits.
+- PNG goes through `minipng` (0BSD, no `unsafe`), used as a patched copy in `third_party/` until two panics the fuzzer found on broken deflate streams are fixed upstream; `third_party/README.md` lists the changes.
 - Each image is decoded, premultiplied and scaled once to its final size (area-average when shrinking, bilinear when enlarging), then cached.
 - Background `fit` modes: `cover`, `contain`, `stretch`, `center`, `tile`.
 - Guards: refuse images over 8192 × 8192 pixels or 128 MiB decoded. On allocation failure, drop images and keep the text UI.
@@ -528,7 +529,9 @@ Catnip draws everything in software into a RAM back buffer and copies only the c
 
 - TrueType/OpenType through `fontdue`, which is `no_std`. Glyphs are rasterised on first use into a cache keyed by font, size and glyph, then blended with the text colour.
 - Text layout handles left to right only, with kerning, alignment, single-line ellipsis truncation and multi-line wrap. No complex shaping and no right-to-left in 1.0.
-- An embedded bitmap font in the binary is used when a theme's font fails to load. Pick one with a permissive license, such as Spleen (BSD-2-Clause) or Terminus (OFL).
+- fontdue parses every glyph a font maps when it loads it (about 50 ms for a full font), so the default theme embeds subsets of Inter and Noto Sans Mono cut to the characters a boot menu shows, with their GPOS kerning folded into a `kern` table; `cargo xtask fonts` makes them (`assets/fonts`, OFL).
+- fontdue trusts more of a font than a file from the ESP deserves: it decodes the full name as UTF-16 without checks, and its rasteriser indexes its buffer unchecked with `f32` arithmetic that loses precision on huge glyphs. `catnip-ui` refuses a font with a broken full name, and leaves out (draws as nothing) any glyph whose box, offset or cell count is far beyond its size, before fontdue rasterises it.
+- An embedded bitmap font in the binary is used when a theme's font fails to load: a PSF2 font rasterised from the Noto Sans Mono subset (OFL).
 
 ### Scaling
 
@@ -1041,6 +1044,7 @@ This design was written from general knowledge, not checked page by page against
 
 - [uefi-rs](https://github.com/rust-osdev/uefi-rs) and [its book](https://rust-osdev.github.io/uefi-rs/)
 - [fontdue](https://github.com/mooman219/fontdue)
+- [minipng](https://github.com/pommicket/minipng)
 - [EDK2 / OVMF](https://github.com/tianocore/edk2)
 - [efifs EFI filesystem drivers](https://efi.akeo.ie/)
 - [sbctl](https://github.com/Foxboron/sbctl)

@@ -24,6 +24,8 @@ mod boot;
 #[cfg(target_os = "uefi")]
 mod clock;
 #[cfg(target_os = "uefi")]
+mod gop;
+#[cfg(target_os = "uefi")]
 mod initrd;
 #[cfg(target_os = "uefi")]
 mod input;
@@ -48,6 +50,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "uefi")]
 mod app {
+    use alloc::boxed::Box;
     use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -63,6 +66,7 @@ mod app {
     use uefi::runtime::{self, VariableVendor};
     use uefi::{Handle, Status, boot, cstr16, system};
 
+    use crate::gop::Gop;
     use crate::input::{self, Event, Events, TICK};
     use crate::tui::Tui;
     use crate::volume::{self, FileError};
@@ -177,20 +181,25 @@ mod app {
             }
         };
         let mut events = Events::new();
-        let mut tui = None;
+        let mut ui = None;
         loop {
             let index = match pending.take() {
                 Some(index) => index,
                 None => {
-                    let tui = shown(&mut tui, &mut menu);
-                    let update = match events.wait() {
+                    let ui = shown(&mut ui, &mut menu, &config.display);
+                    let (update, key_at) = match events.wait() {
                         Event::Key(key) => {
                             logger::test_event(&format!("key {}", key.name()));
-                            menu.on_key(key)
+                            let at = clock::now_us();
+                            (menu.on_key(key), Some(at))
                         }
-                        Event::Tick => menu.on_tick(TICK.as_millis() as u64),
+                        Event::Tick => (menu.on_tick(TICK.as_millis() as u64), None),
                     };
-                    apply(tui, &mut menu, update);
+                    apply(ui, &mut menu, update);
+                    // Key press to updated frame, for the tests.
+                    if let Some(at) = key_at {
+                        logger::test_event(&format!("frame us={}", clock::now_us() - at));
+                    }
                     let Some(index) = update.boot else { continue };
                     index
                 }
@@ -204,34 +213,95 @@ mod app {
                 info!("booting {} ({})", entry.id, entry.title);
             }
             logger::test_event(&format!("boot id={}{}", entry.id, if edited { " edited" } else { "" }));
+            if let Some(ui) = &mut ui {
+                ui.before_boot();
+            }
             events.pause();
             let failure = boot_paths::boot(&entry);
             events.resume();
             warn!("booting {} failed: {} ({})", entry.id, failure.summary, failure.status);
             logger::test_event(&format!("boot-failed id={} status={}", entry.id, failure.status));
             let update = menu.boot_failed(failure.report(&entry));
-            let tui = shown(&mut tui, &mut menu);
-            apply(tui, &mut menu, update);
+            if let Some(Ui::Graphics(_, gop)) = &ui
+                && gop.mode_changed()
+            {
+                info!("the GOP mode changed while {} ran: setting the display up again", entry.id);
+                ui = None;
+            }
+            let shown = shown(&mut ui, &mut menu, &config.display);
+            apply(shown, &mut menu, update);
         }
     }
 
-    /// The text UI, set up and drawn whole the first time it is needed.
-    fn shown<'a>(tui: &'a mut Option<Tui>, menu: &mut Menu) -> &'a mut Tui {
-        tui.get_or_insert_with(|| {
+    /// What the menu is drawn with.
+    enum Ui {
+        Graphics(Box<catnip_ui::Gui>, Gop),
+        Text(Tui),
+    }
+
+    impl Ui {
+        fn draw(&mut self, menu: &mut Menu, redraw: Redraw) {
+            match self {
+                Self::Graphics(gui, gop) => gui.draw(menu, redraw, gop),
+                Self::Text(tui) => tui.draw(menu, redraw),
+            }
+        }
+
+        /// Leaves a black screen to whatever boots next.
+        fn before_boot(&mut self) {
+            if let Self::Graphics(gui, gop) = self {
+                gui.clear(gop);
+            }
+        }
+    }
+
+    /// The UI, set up and drawn whole the first time it is needed: graphics
+    /// if the firmware has a GOP and the screen buffers fit, else text.
+    fn shown<'a>(ui: &'a mut Option<Ui>, menu: &mut Menu, display: &config::Display) -> &'a mut Ui {
+        ui.get_or_insert_with(|| {
             // Only the editor needs these; a menu that boots without
             // showing itself never looks.
             let partitions = volume::partuuids();
             info!("{} GPT partitions visible", partitions.len());
             menu.set_partitions(partitions);
-            let mut tui = Tui::new();
-            tui.draw(menu, Redraw { all: true, ..Redraw::default() });
-            info!("menu drawn at {} us", clock::now_us());
-            tui
+            let mut ui = graphics(display).unwrap_or_else(|| {
+                logger::test_event("display text");
+                Ui::Text(Tui::new())
+            });
+            ui.draw(menu, Redraw { all: true, ..Redraw::default() });
+            let at = clock::now_us();
+            info!("menu drawn at {at} us");
+            logger::test_event(&format!("frame first us={at}"));
+            ui
         })
     }
 
-    fn apply(tui: &mut Tui, menu: &mut Menu, update: Update) {
-        tui.draw(menu, update.redraw);
+    fn graphics(display: &config::Display) -> Option<Ui> {
+        let gop = Gop::open(display.resolution)?;
+        let (width, height) = gop.size();
+        // The text console must not draw over the canvas: hide its cursor
+        // now, and write nothing to it while graphics are up.
+        crate::screen::with(|out| out.enable_cursor(false));
+        if let Some(theme) = &display.theme {
+            info!("display.theme = \"{theme}\": theme folders come with M5; using the built-in list theme");
+        }
+        let start = clock::now_us();
+        match catnip_ui::Gui::new(width, height, catnip_ui::Theme::default_list(), display.scale) {
+            Ok(mut gui) => {
+                gui.set_log(logger::lines);
+                info!("graphics ready in {} us", clock::now_us() - start);
+                logger::test_event(&format!("display graphics {width}x{height}"));
+                Some(Ui::Graphics(Box::new(gui), gop))
+            }
+            Err(e) => {
+                warn!("graphics unavailable ({e}): text mode");
+                None
+            }
+        }
+    }
+
+    fn apply(ui: &mut Ui, menu: &mut Menu, update: Update) {
+        ui.draw(menu, update.redraw);
         if update.redraw.selection.is_some()
             && let Some(entry) = menu.selected_entry()
         {

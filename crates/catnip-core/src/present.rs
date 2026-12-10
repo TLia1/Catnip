@@ -1,0 +1,481 @@
+//! What the screens say, shared by the text-mode UI and the graphical one,
+//! so that both show the same hints, descriptions and editor layout.
+//!
+//! Text comes in runs tagged with a [`Tone`] (what it is, not which colour
+//! it is): the text UI maps tones to the console's 16 colours, the
+//! graphical UI to the theme's palette. The editor, the log and the problem
+//! list are laid out on a grid of character cells, which the graphical UI
+//! draws in the theme's mono font.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use log::Level;
+
+use crate::cmdline::{self, Warning};
+use crate::diag::{Problem, Severity};
+use crate::editor::{Editor, Field};
+use crate::entry::{Entry, EntryKind};
+use crate::key::Action;
+use crate::menu::{self, Menu};
+use crate::text::wrap;
+
+/// What a run of text is, which decides its colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// Ordinary text.
+    Normal,
+    /// Titles, values and anything typed.
+    Strong,
+    /// Paths, hints and other secondary text.
+    Muted,
+    /// Parameter names in the command line.
+    Name,
+    Warning,
+    Error,
+    /// A preset chip that is on.
+    Good,
+}
+
+/// A run of text in one tone. `highlight` draws it inverted: the cursor,
+/// the selected entry, the focused chip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seg {
+    pub text: String,
+    pub tone: Tone,
+    pub highlight: bool,
+}
+
+/// One row of a cell grid, exactly as many characters wide as the grid.
+pub type Row = Vec<Seg>;
+
+/// Builds a [`Row`], cutting what does not fit and padding the rest.
+#[derive(Debug)]
+pub struct RowBuilder {
+    segs: Row,
+    left: usize,
+}
+
+impl RowBuilder {
+    #[must_use]
+    pub fn new(width: usize) -> Self {
+        Self { segs: Vec::new(), left: width }
+    }
+
+    pub fn push(&mut self, text: &str, tone: Tone, highlight: bool) {
+        for c in text.chars() {
+            if self.left == 0 {
+                return;
+            }
+            // Tabs and other controls would move a console's cursor.
+            let c = if c.is_control() { ' ' } else { c };
+            match self.segs.last_mut() {
+                Some(last) if last.tone == tone && last.highlight == highlight => last.text.push(c),
+                _ => self.segs.push(Seg { text: c.into(), tone, highlight }),
+            }
+            self.left -= 1;
+        }
+    }
+
+    #[must_use]
+    pub fn finish(mut self) -> Row {
+        let pad: String = core::iter::repeat_n(' ', self.left).collect();
+        self.push(&pad, Tone::Normal, false);
+        self.segs
+    }
+}
+
+/// A row holding `text` in one tone.
+#[must_use]
+pub fn row(width: usize, text: &str, tone: Tone) -> Row {
+    let mut b = RowBuilder::new(width);
+    b.push(text, tone, false);
+    b.finish()
+}
+
+/// The name of the first key bound to `action`.
+#[must_use]
+pub fn key_name(menu: &Menu, action: Action) -> Option<String> {
+    menu.bindings().keys(action).first().map(|key| key.name())
+}
+
+/// The menu's hint line, from the active bindings so it is never wrong.
+#[must_use]
+pub fn hints(menu: &Menu) -> String {
+    let mut out = String::from("Up/Down select");
+    let mut actions = alloc::vec![Action::Boot];
+    if menu.can_edit() {
+        actions.push(Action::Edit);
+    }
+    actions.push(Action::Log);
+    if !menu.problems().is_empty() {
+        actions.push(Action::Problems);
+    }
+    for action in actions {
+        if let Some(key) = key_name(menu, action) {
+            out.push_str(&format!("   {key} {}", action.label()));
+        }
+    }
+    out
+}
+
+/// The editor's hint line for the focused field.
+#[must_use]
+pub fn editor_hints(editor: &Editor) -> String {
+    let paths = if editor.is_linux() { "  F2 paths" } else { "" };
+    match editor.focus() {
+        Field::Chips => "Space on/off  Left/Right choose  Up back  Enter boot  Esc cancel".into(),
+        Field::Cmdline => format!("Enter boot  Esc cancel  Tab complete{paths}  Ctrl+Z undo  Ctrl+R revert"),
+        Field::Kernel | Field::Initrds => {
+            format!("Enter boot  Esc cancel  Tab next{paths}  Ctrl+Z undo  Ctrl+R revert")
+        }
+    }
+}
+
+/// One line about an entry: what it will load, and with which arguments.
+#[must_use]
+pub fn describe(entry: &Entry) -> String {
+    match &entry.kind {
+        EntryKind::Linux { kernel, cmdline, .. } if cmdline.is_empty() => format!("{kernel}   (no command line)"),
+        EntryKind::Linux { kernel, cmdline, .. } => format!("{kernel} {cmdline}"),
+        EntryKind::Uki { path, cmdline: Some(cmdline), .. } => format!("{path} {cmdline}"),
+        EntryKind::Uki { path, embedded_cmdline: Some(cmdline), .. } => format!("{path} ({cmdline})"),
+        EntryKind::Uki { path, .. } => format!("{path}"),
+        EntryKind::Efi { path, args: Some(args), .. } => format!("{path} {args}"),
+        EntryKind::Efi { path, args: None, .. } => format!("{path}"),
+        EntryKind::FirmwareSetup => "Restart into the firmware setup screen".into(),
+        EntryKind::Reboot => "Restart the machine".into(),
+        EntryKind::Shutdown => "Power the machine off".into(),
+    }
+}
+
+/// The countdown line, if the countdown runs.
+#[must_use]
+pub fn countdown(menu: &Menu) -> Option<String> {
+    match (menu.countdown_secs(), menu.default_entry()) {
+        (Some(secs), Some(entry)) => Some(format!("Booting {} in {secs} s. Press any key to stop.", entry.title)),
+        _ => None,
+    }
+}
+
+/// The banner over the entries, with the key that opens the problem list.
+#[must_use]
+pub fn banner(menu: &Menu) -> Option<(Severity, String)> {
+    menu.banner().map(|(severity, text)| {
+        let more = key_name(menu, Action::Problems).map(|key| format!(" ({key}: details)")).unwrap_or_default();
+        (severity, format!("{text}{more}"))
+    })
+}
+
+/// What the menu says when there is nothing to boot.
+#[must_use]
+pub fn no_entries(menu: &Menu) -> String {
+    let log = key_name(menu, Action::Log).map(|key| format!(" Press {key} for the log.")).unwrap_or_default();
+    format!("No boot entries found.{log}")
+}
+
+/// The problem list wrapped to `width` columns, after telling the menu how
+/// far it may scroll; the lines of the page from its scroll offset.
+pub fn problem_lines(menu: &mut Menu, width: usize, page: usize) -> Vec<(Tone, String)> {
+    let mut lines = Vec::new();
+    if menu.banner().is_some_and(|(_, text)| text.starts_with("Safe mode")) {
+        let text = "Safe mode: catnip.toml could not be used, so the built-in defaults are in use.";
+        lines.extend(wrap(text, width).into_iter().map(|line| (Tone::Error, line)));
+        lines.push((Tone::Normal, String::new()));
+    }
+    for problem in menu.problems() {
+        lines.extend(problem_line(problem, width));
+    }
+    menu.set_problems_geometry(lines.len(), page);
+    let start = menu.problems_offset().min(lines.len());
+    lines[start..].iter().take(page).cloned().collect()
+}
+
+fn problem_line(problem: &Problem, width: usize) -> Vec<(Tone, String)> {
+    let (tone, label) = match problem.severity {
+        Severity::Error => (Tone::Error, "error"),
+        Severity::Warning => (Tone::Warning, "warning"),
+    };
+    wrap(&format!("{label}: {problem}"), width).into_iter().map(|line| (tone, line)).collect()
+}
+
+/// The log wrapped to `width` columns, after telling the menu how far it
+/// may scroll; the page that ends `menu.log_offset()` lines from the newest.
+pub fn log_lines(menu: &mut Menu, log: &[(Level, String)], width: usize, page: usize) -> Vec<(Tone, String)> {
+    let wrapped: Vec<(Tone, String)> = log
+        .iter()
+        .flat_map(|(level, line)| {
+            let tone = match level {
+                Level::Error => Tone::Error,
+                Level::Warn => Tone::Warning,
+                _ => Tone::Normal,
+            };
+            wrap(line, width).into_iter().map(move |part| (tone, part))
+        })
+        .collect();
+    menu.set_log_geometry(wrapped.len(), page);
+    let end = wrapped.len() - menu.log_offset();
+    let start = end.saturating_sub(page);
+    wrapped[start..end].to_vec()
+}
+
+/// The title row of the log and problem views.
+pub const LOG_TITLE: &str = "Log   Up/Down PgUp/PgDn Home/End scroll   Esc back";
+pub const PROBLEMS_TITLE: &str = "Problems   Up/Down PgUp/PgDn Home/End scroll   Esc back";
+/// The last line of the error dialog.
+pub const ERROR_DISMISS: &str = "Press any key to return to the menu.";
+
+/// The editor's rows on a grid of character cells, and which part of each
+/// field is scrolled into view.
+///
+/// ```text
+///   Edit Arch Linux                             <- row 1
+///   \vmlinuz-linux
+///
+///   Command line                                <- F2 adds Kernel and Initrds above
+///   root=PARTUUID=... rw nomodset quiet         <- keys, values, warnings coloured
+///
+///   [ ] nomodeset   [ ] systemd.unit=rescue.target   <- preset chips (Tab)
+///
+///   ! `nomodset`: did you mean `nomodeset`?     <- warnings
+///                                               <- message: completions, notes
+///   Enter boot  Esc cancel  Tab complete  ...   <- hints, the last row
+/// ```
+#[derive(Debug, Default)]
+pub struct EditorLayout {
+    /// First visible row of each field: kernel, initrds, command line.
+    field_top: [usize; 3],
+}
+
+/// The first row of the editor's header.
+const HEADER_ROW: usize = 1;
+
+impl EditorLayout {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forgets the scroll positions, for an editor opened anew.
+    pub fn reset(&mut self) {
+        self.field_top = [0; 3];
+    }
+
+    /// The editor on a grid `width` cells wide and `height` rows tall.
+    pub fn rows(&mut self, editor: &Editor, width: usize, height: usize) -> Vec<Row> {
+        let height = height.max(12);
+        let mut rows: Vec<Row> = (0..height).map(|_| row(width, "", Tone::Normal)).collect();
+        let message_row = height - 2;
+        rows[HEADER_ROW] = row(width, &format!("Edit {}", editor.title()), Tone::Strong);
+        let what = if editor.is_linux() { String::new() } else { "   (Unified Kernel Image)".into() };
+        rows[HEADER_ROW + 1] = row(width, &format!("{}{what}", editor.path()), Tone::Muted);
+
+        let chips = chip_rows(editor, width);
+        // Under the command line: a gap, the chips and a gap, then at
+        // least one row of warnings above the message.
+        let below = if chips.is_empty() { 1 } else { chips.len() + 2 } + 1;
+        let mut fields = Vec::new();
+        if editor.advanced() {
+            fields.extend([(Field::Kernel, "Kernel"), (Field::Initrds, "Initrds, in order, separated by spaces")]);
+        }
+        fields.push((Field::Cmdline, "Command line"));
+        let mut y = HEADER_ROW + 3;
+        for (field, label) in fields {
+            let focused = editor.focus() == field;
+            if let Some(r) = rows.get_mut(y) {
+                *r = row(width, label, if focused { Tone::Strong } else { Tone::Muted });
+            }
+            y += 1;
+            let line = editor.line(field);
+            let total = line.chars().len() / width.max(1) + 1;
+            let field_height = match field {
+                Field::Cmdline => total.min(message_row.saturating_sub(y + below)).max(1),
+                _ => total.min(2),
+            };
+            let index = match field {
+                Field::Kernel => 0,
+                Field::Initrds => 1,
+                _ => 2,
+            };
+            let top = menu::scroll_top(self.field_top[index], line.cursor() / width.max(1), field_height, total);
+            self.field_top[index] = top;
+            let tones = match field {
+                Field::Cmdline => cmdline_tones(line.chars(), editor.warnings()),
+                _ => alloc::vec![Tone::Strong; line.chars().len()],
+            };
+            let cursor = focused.then_some(line.cursor());
+            for r in 0..field_height {
+                if let Some(slot) = rows.get_mut(y + r) {
+                    *slot = field_row(line.chars(), &tones, (top + r) * width, width, cursor);
+                }
+            }
+            y += field_height;
+        }
+        y += 1;
+        if !chips.is_empty() {
+            for chip_row in chips {
+                if let Some(slot) = rows.get_mut(y) {
+                    *slot = chip_row;
+                }
+                y += 1;
+            }
+            y += 1;
+        }
+        let space = message_row.saturating_sub(y);
+        for (offset, line) in warning_lines(editor.warnings(), width, space).into_iter().enumerate() {
+            rows[y + offset] = line;
+        }
+        if let Some(message) = editor.message() {
+            rows[message_row] = row(width, message, Tone::Strong);
+        }
+        rows[height - 1] = row(width, &editor_hints(editor), Tone::Muted);
+        rows
+    }
+}
+
+/// Tones for each character of the command line: names, values, flags, and
+/// whatever a warning points at.
+fn cmdline_tones(line: &[char], warnings: &[Warning]) -> Vec<Tone> {
+    let mut tones = alloc::vec![Tone::Normal; line.len()];
+    for token in cmdline::tokens(line) {
+        let equals = line[token.clone()].iter().position(|&c| c == '=');
+        for i in token.clone() {
+            tones[i] = match equals {
+                Some(at) if i - token.start <= at => Tone::Name,
+                Some(_) => Tone::Strong,
+                None => Tone::Normal,
+            };
+        }
+    }
+    for span in warnings.iter().flat_map(|w| &w.spans) {
+        for tone in tones.iter_mut().take(span.end).skip(span.start) {
+            *tone = Tone::Warning;
+        }
+    }
+    tones
+}
+
+/// One row of a wrapped field from character `start`, with the cursor (if
+/// it is in this field) as a highlighted cell.
+fn field_row(line: &[char], tones: &[Tone], start: usize, width: usize, cursor: Option<usize>) -> Row {
+    let mut b = RowBuilder::new(width);
+    for (at, (&c, &tone)) in line.iter().zip(tones).enumerate().skip(start).take(width) {
+        b.push(c.encode_utf8(&mut [0; 4]), tone, cursor == Some(at));
+    }
+    // A cursor after the last character is a blank highlighted cell.
+    if let Some(at) = cursor
+        && at == line.len()
+        && (start..start + width).contains(&at)
+    {
+        b.push(" ", Tone::Strong, true);
+    }
+    b.finish()
+}
+
+/// The preset chips, `[x] nomodeset` when on, over as many rows as they need.
+fn chip_rows(editor: &Editor, width: usize) -> Vec<Row> {
+    const GAP: usize = 3;
+    let mut rows = Vec::new();
+    let mut current: Option<(RowBuilder, usize)> = None;
+    for (index, preset) in editor.presets().iter().enumerate() {
+        let on = editor.chip_on(index);
+        let label = format!("[{}] {preset}", if on { 'x' } else { ' ' });
+        let len = label.chars().count();
+        let focused = editor.focus() == Field::Chips && editor.chip() == index;
+        let tone = if on { Tone::Good } else { Tone::Normal };
+        let fits = current.as_ref().is_some_and(|(_, used)| used + GAP + len <= width);
+        if !fits && let Some((builder, _)) = current.take() {
+            rows.push(builder.finish());
+        }
+        let (builder, used) = current.get_or_insert_with(|| (RowBuilder::new(width), 0));
+        if *used > 0 {
+            builder.push("   ", Tone::Normal, false);
+            *used += GAP;
+        }
+        builder.push(&label, tone, focused);
+        *used += len;
+    }
+    rows.extend(current.map(|(builder, _)| builder.finish()));
+    rows
+}
+
+/// The warnings, wrapped, in at most `space` rows; the last row says how
+/// many did not fit.
+fn warning_lines(warnings: &[Warning], width: usize, space: usize) -> Vec<Row> {
+    if space == 0 {
+        return Vec::new();
+    }
+    if warnings.is_empty() {
+        return alloc::vec![row(width, "No warnings.", Tone::Muted)];
+    }
+    let mut lines = Vec::new();
+    for (index, warning) in warnings.iter().enumerate() {
+        let wrapped = wrap(&warning.message, width.saturating_sub(2));
+        if lines.len() + wrapped.len() > space {
+            let left = warnings.len() - index;
+            let more = format!("(+{left} more warning{})", if left == 1 { "" } else { "s" });
+            lines.truncate(space - 1);
+            lines.push(row(width, &more, Tone::Warning));
+            return lines;
+        }
+        for (i, part) in wrapped.iter().enumerate() {
+            let prefix = if i == 0 { "! " } else { "  " };
+            lines.push(row(width, &format!("{prefix}{part}"), Tone::Warning));
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::{EfiPath, Origin, VolumeRef};
+    use crate::menu::Options;
+
+    fn linux() -> Entry {
+        let kind = EntryKind::Linux {
+            volume: VolumeRef::Esp,
+            kernel: EfiPath::from_bls("/vmlinuz-linux"),
+            initrds: alloc::vec![EfiPath::from_bls("/initramfs-linux.img")],
+            cmdline: "root=/dev/sda2 nomodset quiet".into(),
+            legacy_initrd: false,
+        };
+        Entry::new("arch", "Arch Linux", kind, Origin::Config)
+    }
+
+    fn text(row: &Row) -> String {
+        row.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn editor_grid() {
+        let editor = Editor::open(0, &linux(), &["nomodeset".into()], None).unwrap();
+        let mut layout = EditorLayout::new();
+        let rows = layout.rows(&editor, 60, 20);
+        assert_eq!(rows.len(), 20);
+        assert!(rows.iter().all(|r| text(r).chars().count() == 60));
+        assert!(text(&rows[1]).starts_with("Edit Arch Linux"));
+        assert!(text(&rows[2]).starts_with("\\vmlinuz-linux"));
+        assert!(text(&rows[4]).starts_with("Command line"));
+        let line = &rows[5];
+        assert!(text(line).starts_with("root=/dev/sda2 nomodset quiet"));
+        assert_eq!((line[0].text.as_str(), line[0].tone), ("root=", Tone::Name));
+        assert!(line.iter().any(|s| s.text == "nomodset" && s.tone == Tone::Warning));
+        // The cursor is at the end, a highlighted blank.
+        assert!(line.iter().any(|s| s.highlight && s.text == " "));
+        assert!(rows.iter().any(|r| text(r).starts_with("[ ] nomodeset")));
+        assert!(rows.iter().any(|r| text(r).starts_with("! `nomodset`: did you mean `nomodeset`?")));
+        assert!(text(&rows[19]).starts_with("Enter boot"));
+    }
+
+    #[test]
+    fn menu_texts() {
+        let menu =
+            Menu::new(alloc::vec![linux()], Options { default: Some(0), timeout_ms: Some(5000), ..Options::default() });
+        assert_eq!(countdown(&menu).as_deref(), Some("Booting Arch Linux in 5 s. Press any key to stop."));
+        assert!(hints(&menu).contains("E edit"));
+        assert_eq!(describe(&menu.entries()[0]), "\\vmlinuz-linux root=/dev/sda2 nomodset quiet");
+        assert_eq!(banner(&menu), None);
+    }
+}

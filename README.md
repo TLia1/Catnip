@@ -2,7 +2,7 @@
 
 A UEFI boot manager for Linux-first machines: themed from text files, snapshot-aware, with a safe kernel command-line editor. See [docs/DESIGN.md](docs/DESIGN.md).
 
-**Status: M3 (command-line editor).** Catnip reads `/EFI/catnip/catnip.toml`, finds what there is to boot, shows a text menu, counts down to the default entry and boots it: Linux through the kernel's EFI stub, with a command line and initrds served over LoadFile2, Unified Kernel Images and any other EFI application by chainloading. A boot that fails shows the EFI status and returns to the menu; `L` or F12 opens the log. `E` opens a [command-line editor](#the-command-line-editor) that boots an edited line once.
+**Status: M4 (graphics).** Catnip reads `/EFI/catnip/catnip.toml`, finds what there is to boot, shows a [graphical menu](#graphics) (or a text one without a graphics adapter), counts down to the default entry and boots it: Linux through the kernel's EFI stub, with a command line and initrds served over LoadFile2, Unified Kernel Images and any other EFI application by chainloading. A boot that fails shows the EFI status and returns to the menu; `L` or F12 opens the log. `E` opens a [command-line editor](#the-command-line-editor) that boots an edited line once.
 
 Nothing is hard-coded any more. The menu lists, in this order:
 
@@ -53,6 +53,20 @@ Menu:
   auto-windows     Windows Boot Manager             \EFI\Microsoft\Boot\bootmgfw.efi
   ...
 ```
+
+## Graphics
+
+The menu is drawn with the firmware's Graphics Output Protocol at the display's native resolution, in the built-in list theme: a dark gradient, the entries in a centred panel, details for the selected entry in a monospace font, hints at the bottom. Text is anti-aliased TrueType (Inter and Noto Sans Mono, embedded; see [assets/fonts](assets/fonts/README.md)) and sharp at any scale. The editor, the log, the problems list and the error dialog are drawn the same way.
+
+```toml
+[display]
+resolution = "native"    # the display's preferred mode (EDID), else the firmware's current one; "keep"; or "1920x1080"
+scale = "auto"           # 1 up to 1200 pixels tall, 1.5 up to 1800, 2 above; or a number from 0.5 to 8
+```
+
+Only what changes is redrawn and copied to the screen, so keys answer within a frame. In QEMU the first frame comes about 50 ms after Catnip starts (the target is 300 ms), and keys take under 7 ms at 1920x1080. A hidden menu that boots without a key press sets up no graphics at all. Without a GOP (`-vga none`, a serial console, some servers), or if the screen buffers cannot be allocated, Catnip falls back to the text menu, which works as before. Before booting, the screen is cleared to black and the mode is left for the kernel's `efifb` or `simpledrm`.
+
+`display.theme` is read but themes are not loaded yet: the theme engine, with theme folders, the grid style and `catnip-preview`, is M5.
 
 ## The command-line editor
 
@@ -110,7 +124,7 @@ Over a serial console (`cargo xtask run --headless`), Ctrl+letter arrives as con
 
 ```bash
 cargo xtask run                 # build, write a GPT disk with a FAT32 ESP, boot it in QEMU
-cargo xtask run --headless      # same, serial on the terminal only
+cargo xtask run --headless      # same, without a display adapter: the text menu, on the terminal
 cargo xtask run --config my.toml
                                 # boot with your own catnip.toml (checked first)
 cargo xtask run --kernel /usr/lib/modules/$(uname -r)/vmlinuz
@@ -118,24 +132,28 @@ cargo xtask run --kernel /usr/lib/modules/$(uname -r)/vmlinuz
 cargo xtask build --release     # target/xtask/x86_64-release/catnipx64.efi
 cargo xtask build --arch aarch64
 cargo xtask test                # unit tests, no_std builds, QEMU boot tests
+cargo xtask test graphics editor
+                                # only those QEMU tests (menu, safe-mode, graphics, linux, editor)
 cargo xtask lint                # rustfmt check + Clippy (host and UEFI targets)
 cargo xtask fuzz --time 60      # fuzz the parsers and the editor, a minute each (needs nightly and cargo-fuzz)
+cargo xtask fonts               # remake the embedded fonts from installed Inter and Noto Sans Mono
 cargo run -p catnipctl -- check --esp /boot
                                 # check catnip.toml and the entries on an ESP
 ```
 
 Without `--config`, `cargo xtask run` writes a `catnip.toml` that turns on the serial log and, with `--kernel`, adds a `linux` entry. The default initramfs is a test one whose `/init` prints the command line and the initrds it received, then powers off. Pass `--initrd PATH` for your own and `--cmdline TEXT` to replace the default `console=tty0 console=ttyS0`.
 
-`cargo xtask test` boots QEMU four times, with copies of Catnip standing in for Windows, a UKI and a kernel (each reports where it was loaded from and with which options):
+`cargo xtask test` boots QEMU six times, with copies of Catnip standing in for Windows, a UKI and a kernel (each reports where it was loaded from and with which options). The menu, graphics and Linux tests have a display adapter, so the menu is in graphics; the safe-mode and editor tests have none, so it is in text:
 
-- **Menu**: a disk with an ESP and an XBOOTLDR partition, manual entries (one a sub-entry with a hotkey), BLS entries (a duplicate, one out of tries, one broken), a UKI, Windows and a hidden EFI shell. It checks the order of the menu and the editor on the broken entry: a typo warning, Tab completion, a preset chip, and Ctrl+P to fix its kernel path before booting it. It checks the error dialog for a kernel that is not an EFI image, boots the UKI with an edited command line, throws an edit away, chainloads the XBOOTLDR entry and "Windows" in turn, and shuts down.
+- **Menu**: a disk with an ESP and an XBOOTLDR partition, at the resolution `display.resolution` names, manual entries (one a sub-entry with a hotkey), BLS entries (a duplicate, one out of tries, one broken), a UKI, Windows and a hidden EFI shell. It checks the order of the menu and the editor on the broken entry: a typo warning, Tab completion, a preset chip, and Ctrl+P to fix its kernel path before booting it. It checks the error dialog for a kernel that is not an EFI image, boots the UKI with an edited command line, throws an edit away, chainloads the XBOOTLDR entry and "Windows" in turn, and shuts down.
+- **Graphics** (the M4 gate), on a release build, at 1920x1080 and at 2560x1600: the first frame must come within 300 ms of Catnip starting, and at 1920x1080 each key's frame within 16 ms (with KVM; under TCG the times are only printed). Screenshots over QMP check the frame's size and background and that Down moves the selection one row.
 - **Safe mode**: a `catnip.toml` with a syntax error is reported with its line, and the countdown boots the discovered default.
-- **Linux**: a hidden menu boots the BLS entry picked by a `default` glob without a key press; the real kernel's `/init` checks the exact command line (from two `options` lines) and both initrds.
+- **Linux**: a hidden menu boots the BLS entry picked by a `default` glob without a key press or any graphics; the real kernel's `/init` checks the exact command line (from two `options` lines) and both initrds.
 - **Editor** (the M3 gate): an entry whose `root=PARTUUID=` has a typo gets a warning naming the disk's real root partition; the test fixes the typo in the editor and boots, and the kernel's `/init` checks it received the fixed line.
 
 Every test disk has an empty "Linux root" partition with a fixed PARTUUID, for the editor's partition checks.
 
-`cargo xtask fuzz` runs the fuzz targets in `fuzz/` (TOML, `catnip.toml`, BLS, PE headers, os-release, versions, globs, command-line checks, and the editor fed random keys); CI fuzzes them on every change to `catnip-core` and every night.
+`cargo xtask fuzz` runs the fuzz targets in `fuzz/` (TOML, `catnip.toml`, BLS, PE headers, os-release, versions, globs, command-line checks, the editor fed random keys, PNG, QOI and BMP images, and TrueType and PSF fonts); CI fuzzes them on every change to `catnip-core` or `catnip-ui` and every night.
 
 Under `cargo xtask run`, the serial port is on your terminal: log lines appear there, and keys typed there reach the firmware. Everything else goes after `--`, straight to QEMU, for example `cargo xtask run -- -smp 4`.
 
@@ -175,11 +193,12 @@ sudo efibootmgr --bootnext XXXX
 | Path | What |
 | --- | --- |
 | `crates/catnip-core` | `no_std`: TOML parser, `catnip.toml`, BLS, PE and os-release readers, discovery, entry model, menu state machine, line editor and command-line checks, log ring buffer |
-| `crates/catnip-ui` | `no_std`: canvas, compositor, fonts, themes (from M4) |
+| `crates/catnip-ui` | `no_std`: canvas, dirty-rectangle compositor, PNG/QOI/BMP decoding, TrueType and PSF text, the default list theme, the graphical menu |
 | `crates/catnip-efi` | The UEFI binary, the only crate that talks to the firmware |
 | `crates/catnipctl` | Linux CLI: `check` (snapshots from M6, overrides from M7) |
 | `crates/catnip-preview` | Desktop theme previewer (M5) |
-| `xtask` | Build, image, run and test tooling |
+| `xtask` | Build, image, run and test tooling; the font subsetter |
+| `assets` | The embedded fonts (with their licences) and logo |
 | `tests/linux-init.rs` | The test `/init` that the Linux boot test runs |
 | `fuzz` | cargo-fuzz targets for the parsers, with seed inputs |
 | `.github/workflows` | CI: lint, tests with QEMU, fuzzing |

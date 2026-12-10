@@ -3,15 +3,17 @@
 //! ```text
 //! cargo xtask build [--release] [--arch x86_64|aarch64]
 //! cargo xtask run   [--release] [--headless] [--config FILE] [--kernel PATH [--initrd PATH] [--cmdline TEXT]] [-- <extra qemu args>]
-//! cargo xtask test  [--no-qemu]
+//! cargo xtask test  [--no-qemu | TEST…]
 //! cargo xtask lint
 //! cargo xtask fuzz  [--time SECS] [TARGET…]
+//! cargo xtask fonts [--sans FILE] [--mono FILE]
 //! ```
 
 #![forbid(unsafe_code)]
 
 mod build;
 mod cpio;
+mod fonts;
 mod image;
 mod linux;
 mod pe;
@@ -31,9 +33,9 @@ enum Cli {
     Build(BuildArgs),
     /// Build, write a GPT disk image with a FAT32 ESP, and boot it in QEMU with OVMF.
     ///
-    /// The firmware text console shows in the QEMU window and, with the log,
-    /// on this terminal through the emulated serial port. Keys typed here
-    /// reach the firmware too.
+    /// The menu shows in graphics in the QEMU window; the log, and the
+    /// firmware text console, on this terminal through the emulated serial
+    /// port. Keys typed here reach the firmware too.
     Run(RunArgs),
     /// Host unit tests, a no_std build of the portable crates, and QEMU boot tests.
     Test(TestArgs),
@@ -45,6 +47,27 @@ enum Cli {
     /// `cargo install cargo-fuzz`. New inputs go to fuzz/corpus/<target>,
     /// crashes to fuzz/artifacts/<target>.
     Fuzz(FuzzArgs),
+    /// Remake the embedded fonts in assets/fonts from fonts installed here.
+    ///
+    /// Subsets Inter and Noto Sans Mono to the characters a boot menu
+    /// shows, with their kerning, and rasterises the bitmap fallback font.
+    Fonts(FontsArgs),
+}
+
+#[derive(Debug, Args)]
+struct FontsArgs {
+    /// Inter, as a collection with every weight (Arch: inter-font).
+    #[arg(long, default_value_os_t = fonts::default_sans())]
+    sans: PathBuf,
+    /// The face of --sans to use for text.
+    #[arg(long, default_value_t = 0)]
+    sans_index: u32,
+    /// The face of --sans to use for titles and the selection.
+    #[arg(long, default_value_t = 12)]
+    bold_index: u32,
+    /// Noto Sans Mono Regular (Arch: noto-fonts).
+    #[arg(long, default_value_os_t = fonts::default_mono())]
+    mono: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -69,7 +92,8 @@ struct BuildArgs {
 struct RunArgs {
     #[command(flatten)]
     build: BuildArgs,
-    /// No QEMU window: serial on this terminal only.
+    /// No QEMU window and no display adapter: without a GOP the menu is in
+    /// text, here on this terminal through serial.
     #[arg(long)]
     headless: bool,
     /// The catnip.toml to put on the ESP. By default, one that turns on the
@@ -100,6 +124,10 @@ struct TestArgs {
     /// Skip the QEMU boot tests.
     #[arg(long)]
     no_qemu: bool,
+    /// Run only these QEMU tests, and not the host tests
+    /// (menu, safe-mode, graphics, linux, editor).
+    #[arg(conflicts_with = "no_qemu")]
+    tests: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -190,6 +218,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cli::Test(args) => test::run(&args),
         Cli::Lint => lint(),
         Cli::Fuzz(args) => fuzz(&args),
+        Cli::Fonts(args) => {
+            fonts::run(&args)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

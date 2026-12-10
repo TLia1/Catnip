@@ -1,4 +1,4 @@
-# Fuzzes catnip-core's parsers (DESIGN.md, Roadmap: M2 gate): a minute per
+# Fuzzes the parsers in catnip-core and catnip-ui (DESIGN.md, Roadmap: M2 gate): a minute per
 # target on every change to them, ten minutes per target every night. The
 # corpus carries over between runs through the cache.
 name: Fuzz
@@ -6,9 +6,9 @@ name: Fuzz
 on:
   push:
     branches: [main]
-    paths: ["crates/catnip-core/**", "fuzz/**", ".github/workflows/fuzz.yml"]
+    paths: ["crates/catnip-core/**", "crates/catnip-ui/**", "third_party/**", "fuzz/**", ".github/workflows/fuzz.yml"]
   pull_request:
-    paths: ["crates/catnip-core/**", "fuzz/**", ".github/workflows/fuzz.yml"]
+    paths: ["crates/catnip-core/**", "crates/catnip-ui/**", "third_party/**", "fuzz/**", ".github/workflows/fuzz.yml"]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:

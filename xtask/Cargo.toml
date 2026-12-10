@@ -15,7 +15,10 @@ clap = { version = "4.6.10", features = ["derive"] }
 # strict firmware reject. Upstream master fixes that; move to 0.4 when it ships.
 fatfs = { git = "https://github.com/rafalh/rust-fatfs", rev = "38b3a7950bf0e765e34286d1dfe76c519ee347e2" }
 fscommon = "0.1.1"
+# `cargo xtask fonts`: reading fonts and rasterising the bitmap fallback.
+fontdue = "0.9.5"
 gpt = "4.1.0"
+ttf-parser = "0.25.1"
 uuid = "1.29.3"
 
 [lints]
