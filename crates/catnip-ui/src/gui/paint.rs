@@ -379,7 +379,7 @@ impl Scene {
             text(canvas, fonts, self.faces.small, row(x), &shown, look.subtitle, Align::Left);
             x += fonts.measure(self.faces.small, &shown) + m.gap;
         }
-        if let Some(count) = present::snapshot_count(entry)
+        if let Some(count) = present::note(entry)
             && right - x > m.gap * 2
         {
             let shown = fonts.ellipsize(self.faces.small, &count, right - x);

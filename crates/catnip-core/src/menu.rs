@@ -11,7 +11,7 @@
 //! fails. The password prompt arrives with M8.
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::config::{MenuMode, Timeout};
@@ -21,6 +21,7 @@ use crate::entry::{Entry, EntryKind};
 use crate::guid::Guid;
 pub use crate::key::Key;
 use crate::key::{Action, Bindings};
+use crate::overrides::Change;
 use crate::snapshot::{self, Snapshot};
 
 /// What the error dialog says. The firmware layer fills it in when a boot
@@ -100,6 +101,12 @@ pub struct Update {
     pub boot: Option<usize>,
     pub editor: Option<EditorEvent>,
     pub snapshots: Option<SnapshotEvent>,
+    /// The user made this entry the default (`d`): write
+    /// `LoaderEntryDefault`.
+    pub set_default: Option<usize>,
+    /// Ctrl+S in the editor saved a command line: get the change with
+    /// [`Menu::take_override_change`] and store it before booting.
+    pub override_change: bool,
 }
 
 /// What [`Menu::boot_entry`] hands over.
@@ -181,6 +188,11 @@ pub struct Menu {
     /// PARTUUIDs of the partitions the firmware sees, for the editor's
     /// `root=PARTUUID=` check.
     partitions: Option<Vec<Guid>>,
+    /// A one-line note in place of the banner, until the next key: what
+    /// a key just did.
+    notice: Option<String>,
+    /// What Ctrl+S just saved, for the firmware layer to store.
+    override_change: Option<Change>,
 }
 
 /// How far a scrolling view is from its starting end.
@@ -248,7 +260,20 @@ impl Menu {
             snapshot_page: 10,
             editor_snapshot: None,
             partitions: None,
+            notice: None,
+            override_change: None,
         }
+    }
+
+    /// What Ctrl+S saved, once, after an [`Update::override_change`].
+    pub fn take_override_change(&mut self) -> Option<Change> {
+        self.override_change.take()
+    }
+
+    /// The note a key just left, shown in place of the banner.
+    #[must_use]
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     #[must_use]
@@ -349,10 +374,14 @@ impl Menu {
         &self.problems
     }
 
-    /// The one-line summary of the problems shown over the entries.
+    /// The one-line summary of the problems shown over the entries, or
+    /// the notice a key just left.
     #[must_use]
     pub fn banner(&self) -> Option<(Severity, String)> {
-        diag::banner(&self.problems, self.safe_mode)
+        match &self.notice {
+            Some(notice) => Some((Severity::Warning, notice.clone())),
+            None => diag::banner(&self.problems, self.safe_mode),
+        }
     }
 
     /// Adds problems found after the menu was made: the theme's, which the
@@ -442,6 +471,9 @@ impl Menu {
         if self.countdown_ms.take().is_some() {
             update.redraw.countdown = true;
         }
+        if self.notice.take().is_some() {
+            update.redraw.all = true;
+        }
         match self.view {
             View::Menu => self.menu_key(key, &mut update),
             View::Snapshots => self.snapshots_key(key, &mut update),
@@ -519,6 +551,17 @@ impl Menu {
                 Some(Action::Problems) if !self.problems.is_empty() => {
                     self.problem_scroll.offset = 0;
                     self.open(View::Problems, update);
+                }
+                Some(Action::SetDefault) => {
+                    let Some(entry) = self.entries.get(self.selected) else { return };
+                    self.notice = Some(if entry.is_tool() {
+                        format!("{} cannot be the default entry.", entry.title)
+                    } else {
+                        self.default = Some(self.selected);
+                        update.set_default = Some(self.selected);
+                        format!("{} is now the default entry.", entry.title)
+                    });
+                    update.redraw.all = true;
                 }
                 Some(_) => {}
                 None => {
@@ -615,7 +658,16 @@ impl Menu {
                 kept.reopen();
                 Some(kept)
             }
-            _ => Editor::open(self.selected, entry, &self.editor_options.presets, self.partitions.clone()),
+            _ => Editor::open(self.selected, entry, &self.editor_options.presets, self.partitions.clone()).map(
+                |mut editor| {
+                    // A snapshot's line is the parent's, adjusted: only
+                    // entries keep a saved one.
+                    if snapshot.is_none() {
+                        editor.allow_saving(entry.original_cmdline.clone());
+                    }
+                    editor
+                },
+            ),
         };
         self.editor_snapshot = snapshot;
         if self.editor.is_some() {
@@ -643,14 +695,29 @@ impl Menu {
                 self.open(back, update);
                 update.editor = Some(EditorEvent::Cancelled);
             }
-            Outcome::Boot => {
+            outcome @ (Outcome::Boot | Outcome::Save) => {
                 let index = editor.index();
                 let parent = &self.entries[index];
                 let original = match self.editor_snapshot.and_then(|i| parent.snapshots.get(i)) {
                     Some(snapshot) => snapshot.entry(parent),
                     None => parent.clone(),
                 };
-                self.pending = Some((index, editor.apply(&original), true));
+                let booted = editor.apply(&original);
+                if outcome == Outcome::Save {
+                    // The saved line is the entry's from now on, so the
+                    // editor has nothing left to keep for a failed boot.
+                    let line = editor.line(crate::editor::Field::Cmdline).text().trim().to_string();
+                    self.editor = None;
+                    let entry = &mut self.entries[index];
+                    let own = entry.original_cmdline.take().or_else(|| entry.cmdline().map(String::from));
+                    entry.set_cmdline(&line);
+                    // Saving the entry's own line forgets the saved one.
+                    entry.original_cmdline = own.filter(|own| *own != line);
+                    let cmdline = entry.original_cmdline.is_some().then_some(line);
+                    self.override_change = Some(Change { id: entry.id.to_string(), cmdline });
+                    update.override_change = true;
+                }
+                self.pending = Some((index, booted, true));
                 // Nothing to redraw: booting clears the screen, and a
                 // failure opens the error dialog, then the menu.
                 self.view = View::Menu;
@@ -1037,6 +1104,58 @@ mod tests {
         assert_eq!(menu.banner(), None);
         menu.on_key(Key::Char('p'));
         assert_eq!(menu.view(), &View::Menu);
+    }
+
+    #[test]
+    fn d_makes_the_selection_the_default() {
+        let mut menu = menu();
+        menu.on_key(Key::Down);
+        let update = menu.on_key(Key::Char('d'));
+        assert_eq!(update.set_default, Some(1));
+        assert!(update.redraw.all);
+        assert_eq!(menu.default_entry().map(|e| e.id.as_str()), Some("windows"));
+        assert_eq!(menu.banner().unwrap().1, "windows is now the default entry.");
+        // The notice goes with the next key.
+        assert!(menu.on_key(Key::Up).redraw.all);
+        assert_eq!(menu.notice(), None);
+        // A tool cannot be the default.
+        menu.on_key(Key::End);
+        assert_eq!(menu.on_key(Key::Char('d')).set_default, None);
+        assert_eq!(menu.default_entry().map(|e| e.id.as_str()), Some("windows"));
+        assert_eq!(menu.notice(), Some("shutdown cannot be the default entry."));
+    }
+
+    #[test]
+    fn ctrl_s_saves_the_line_and_boots_it() {
+        let mut menu = Menu::new(vec![linux("arch", "root=/dev/sda2 rw")], with(Some(0), None));
+        menu.on_key(Key::Char('e'));
+        for c in " quiet".chars() {
+            menu.on_key(Key::Char(c));
+        }
+        let update = menu.on_key(Key::Ctrl('s'));
+        assert_eq!(update.boot, Some(0));
+        assert!(update.override_change);
+        let change = menu.take_override_change().unwrap();
+        assert_eq!((change.id.as_str(), change.cmdline.as_deref()), ("arch", Some("root=/dev/sda2 rw quiet")));
+        let boot = menu.boot_entry(0);
+        assert!(boot.edited);
+        assert_eq!(boot.entry.cmdline(), Some("root=/dev/sda2 rw quiet"));
+        // The entry keeps the saved line, and knows its own.
+        let entry = &menu.entries()[0];
+        assert_eq!(entry.cmdline(), Some("root=/dev/sda2 rw quiet"));
+        assert_eq!(entry.original_cmdline.as_deref(), Some("root=/dev/sda2 rw"));
+
+        // Back in the editor (the boot failed), Ctrl+O and Ctrl+S forget it.
+        menu.boot_failed(ErrorReport { title: "x".into(), lines: vec![] });
+        menu.on_key(Key::Enter);
+        menu.on_key(Key::Char('e'));
+        assert_eq!(menu.editor().unwrap().line(crate::editor::Field::Cmdline).text(), "root=/dev/sda2 rw quiet");
+        menu.on_key(Key::Ctrl('o'));
+        let update = menu.on_key(Key::Ctrl('s'));
+        assert!(update.override_change);
+        assert_eq!(menu.take_override_change().unwrap().cmdline, None);
+        assert_eq!(menu.entries()[0].original_cmdline, None);
+        assert_eq!(menu.boot_entry(0).entry.cmdline(), Some("root=/dev/sda2 rw"));
     }
 
     fn menu_without_problems() -> Menu {

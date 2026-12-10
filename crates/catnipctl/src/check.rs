@@ -68,11 +68,17 @@ pub fn run(options: &Options, out: &mut impl Write) -> io::Result<bool> {
             return Ok(false);
         }
     }
-    run_on(options, volumes::find(options.esp.as_deref(), options.xbootldr.as_deref()), out)
+    let vars = crate::efivars::Efivars::system();
+    run_on(options, volumes::find(options.esp.as_deref(), options.xbootldr.as_deref()), &vars, out)
 }
 
 /// [`run`] on the volumes given.
-fn run_on(options: &Options, volumes: Vec<volumes::HostVolume>, out: &mut impl Write) -> io::Result<bool> {
+fn run_on(
+    options: &Options,
+    volumes: Vec<volumes::HostVolume>,
+    vars: &crate::efivars::Efivars,
+    out: &mut impl Write,
+) -> io::Result<bool> {
     let storage = HostStorage { volumes };
     let esp = storage.volumes.iter().find(|v| v.info.role == Role::Esp);
     let xbootldr = storage.volumes.iter().find(|v| v.info.role == Role::Xbootldr);
@@ -117,11 +123,21 @@ fn run_on(options: &Options, volumes: Vec<volumes::HostVolume>, out: &mut impl W
         let context = Context { config: &config, firmware_setup: firmware_setup_supported(), own_path: None };
         let found = discover::discover(&storage, &context);
         problems.extend(found.problems);
-        let chosen = discover::choose_default(&found.entries, &config.boot.default, None);
+        entries = found.entries;
+        // What the EFI variables change, as at boot: saved command lines,
+        // and the default chosen from them.
+        if let Ok(overrides) = crate::boot_menu::load_overrides(vars) {
+            overrides.apply(&mut entries);
+        }
+        let entry_vars = catnip_core::bli::EntryVars {
+            oneshot: vars.loader_str(catnip_core::bli::LOADER_ENTRY_ONESHOT),
+            default: vars.loader_str(catnip_core::bli::LOADER_ENTRY_DEFAULT),
+            last_booted: vars.loader_str(catnip_core::bli::LOADER_ENTRY_LAST_BOOTED),
+        };
+        let (chosen, _) = catnip_core::bli::choose_default(&entries, &config.boot.default, &entry_vars);
         if let Some(warning) = chosen.warning {
             problems.push(Problem::warning(config::FILE, config.boot.default_pos, warning));
         }
-        entries = found.entries;
         default = chosen.index;
     }
 
@@ -254,6 +270,7 @@ pub fn menu(entries: &[Entry], default: Option<usize>) -> String {
         let mark = if Some(index) == default { '*' } else { ' ' };
         let target = target(entry);
         let bad = if entry.is_bad() { "  [no tries left]" } else { "" };
+        let bad = if entry.original_cmdline.is_some() { format!("{bad}  [edited]") } else { bad.to_string() };
         let snapshots = match entry.snapshots.len() {
             0 => String::new(),
             n => {
@@ -358,7 +375,8 @@ mod tests {
         // Only this ESP, not whatever the machine running the test has mounted.
         let info = VolumeInfo { handle: 0, role: Role::Esp, partuuid: None, label: None };
         let volumes = vec![volumes::HostVolume { info, root: esp.0.clone() }];
-        let ok = run_on(&options, volumes, &mut out).unwrap();
+        let vars = crate::efivars::Efivars::at(std::path::Path::new("/nonexistent/efivars"));
+        let ok = run_on(&options, volumes, &vars, &mut out).unwrap();
         (ok, String::from_utf8(out).unwrap())
     }
 

@@ -2,7 +2,7 @@
 
 A UEFI boot manager for Linux-first machines: themed from text files, snapshot-aware, with a safe kernel command-line editor. See [docs/DESIGN.md](docs/DESIGN.md).
 
-**Status: M6 (snapshots).** Catnip reads `/EFI/catnip/catnip.toml`, finds what there is to boot, shows a [graphical menu](#graphics) drawn by a [theme](#themes) (or a text one without a graphics adapter), counts down to the default entry and boots it: Linux through the kernel's EFI stub, with a command line and initrds served over LoadFile2, Unified Kernel Images and any other EFI application by chainloading. A boot that fails shows the EFI status and returns to the menu; `L` or F12 opens the log. `E` opens a [command-line editor](#the-command-line-editor) that boots an edited line once. `S` or Tab opens an entry's [snapshots](#snapshots), each booted with the kernel and initramfs it was taken with.
+**Status: M7 (daily driver).** Catnip reads `/EFI/catnip/catnip.toml`, finds what there is to boot, shows a [graphical menu](#graphics) drawn by a [theme](#themes) (or a text one without a graphics adapter), counts down to the default entry and boots it: Linux through the kernel's EFI stub, with a command line and initrds served over LoadFile2, Unified Kernel Images and any other EFI application by chainloading. A boot that fails shows the EFI status and returns to the menu; `L` or F12 opens the log. `E` opens a [command-line editor](#the-command-line-editor) that boots an edited line once. `S` or Tab opens an entry's [snapshots](#snapshots), each booted with the kernel and initramfs it was taken with. It speaks systemd's [Boot Loader Interface](#the-boot-loader-interface), so `bootctl`, `systemctl reboot --boot-loader-entry=` and `systemd-bless-boot` work with it, and [`catnipctl install`](#installing) makes it your boot loader.
 
 Nothing is hard-coded any more. The menu lists, in this order:
 
@@ -22,7 +22,7 @@ A minimal `catnip.toml` for Arch with the ESP at `/boot` (every key is optional;
 ```toml
 [boot]
 timeout = 5              # seconds; 0 boots at once; -1 waits forever
-default = "arch"         # an id or a glob such as "arch*"; "@saved" arrives in M7
+default = "@saved"       # the entry booted last; or an id, or a glob such as "arch*"
 menu = "visible"         # "hidden": boot the default unless a key is pressed in time
 
 [[entry]]
@@ -143,6 +143,8 @@ console=ttyS0 quiet root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00f rw
 | F2 or Ctrl+P | Also edit the kernel path and the initrd list (Linux entries only) |
 | ↑ ↓ | Move between rows and fields |
 | Enter or F10 | Boot once with the edits |
+| Ctrl+S | Save the command line for later boots, then boot |
+| Ctrl+O | Put back the entry's own command line, when a saved one is in use |
 | Esc | Back to the menu |
 
 Warnings appear under the line as you type, and none of them stops you booting: parameter names within two typos of a known one (`nomodset` → `nomodeset`, out of some 370 kernel, systemd, dracut and mkinitcpio parameters), `systemd.unit=` targets, a parameter given twice, an unbalanced `"`, a line over the kernel's 2048 bytes, and `root=PARTUUID=` or `resume=PARTUUID=` naming a partition the firmware cannot see (with the closest one it can). The chips come from `editor.presets`:
@@ -153,7 +155,18 @@ mode = "enabled"         # "disabled" turns `E` off
 presets = ["nomodeset", "systemd.unit=rescue.target", "systemd.unit=emergency.target"]
 ```
 
-Not yet: Ctrl+S (saving an edit for later boots) arrives with the overrides in M7, and `mode = "password"` with the lockdown in M8; until then `password` disables the editor. Under Secure Boot a UKI ignores any command line it is given, so there `E` on a UKI explains that and shows the line it embeds.
+Ctrl+S saves the edited command line for later boots, then boots it. Saved lines live in an EFI variable (`CatnipOverrides`, 4 KiB at most), never in `catnip.toml` or a BLS file; an entry using one shows an `edited` note, and in its editor Ctrl+O brings back the entry's own line (saving that forgets the saved one). A saved line whose entry disappears, say after a kernel update renamed its BLS file, is dropped. From Linux, `catnipctl overrides` lists them, `clear [ID]` forgets them, and `promote ID` writes one into `catnip.toml` or the entry's BLS file:
+
+```text
+$ sudo catnipctl overrides
+arch
+  saved: root=PARTUUID=... rw quiet nomodeset
+  own:   root=PARTUUID=... rw quiet
+$ sudo catnipctl overrides promote arch
+Wrote the command line of arch into /boot/EFI/catnip/catnip.toml, and forgot the saved one.
+```
+
+`mode = "password"` arrives with the lockdown in M8; until then `password` disables the editor. Under Secure Boot a UKI ignores any command line it is given, so there `E` on a UKI explains that and shows the line it embeds.
 
 Over a serial console (`cargo xtask run --headless`), Ctrl+letter arrives as control codes and always works, but whether the firmware decodes a terminal's Home, End, F-key and Ctrl+arrow sequences depends on the firmware: use Ctrl+A, Ctrl+E, Ctrl+P and Enter.
 
@@ -186,19 +199,7 @@ sudo catnipctl rollback 142             # then reboot
 
 On a flat layout (`rootflags=subvol=@`), `@` is kept as `@.pre-rollback-<date>` and replaced by a writable snapshot of 142; an entry that boots the default subvolume gets `snapper rollback` instead. If 142 had another kernel, its kernel and initramfs are copied back onto the ESP, then the snapshots are synced again.
 
-Setting it up by hand until the package arrives in M7 (Arch, mkinitcpio with the busybox `base udev` hooks, ESP at `/boot`):
-
-```bash
-cargo build --release -p catnipctl
-sudo install -Dm0755 target/release/catnipctl /usr/bin/catnipctl
-sudo install -Dm0644 initramfs/mkinitcpio/install/catnip-overlay /etc/initcpio/install/catnip-overlay
-sudo install -Dm0644 initramfs/mkinitcpio/hooks/catnip-overlay /etc/initcpio/hooks/catnip-overlay
-sudo install -Dm0644 packaging/pacman/00-catnip-capture.hook packaging/pacman/95-catnip-sync.hook -t /etc/pacman.d/hooks
-sudo install -Dm0755 packaging/snapper/50-catnip /usr/lib/snapper/plugins/50-catnip
-sudo install -Dm0644 packaging/systemd/catnip-snapshots-sync.service packaging/systemd/catnip-snapshots-sync.path -t /etc/systemd/system
-```
-
-Then add `catnip-overlay` to `HOOKS` in `/etc/mkinitcpio.conf`, after `filesystems`, and rebuild the images and the menu:
+The [package](#installing) installs `catnipctl`, the pacman hooks, the snapper plugin, the systemd units and the initramfs hooks. Add `catnip-overlay` to `HOOKS` in `/etc/mkinitcpio.conf`, after `filesystems`, and rebuild the images and the menu:
 
 ```bash
 sudo mkinitcpio -P
@@ -208,7 +209,7 @@ sudo mkinitcpio -P
 sudo catnipctl snapshots sync
 ```
 
-With the `systemd` hook in `HOOKS`, use `sd-catnip-overlay` instead, and install [catnip-overlay.service](initramfs/systemd/catnip-overlay.service) as `/usr/lib/catnip/catnip-overlay.service`; dracut has [a module](initramfs/dracut/90catnip-overlay) to copy to `/usr/lib/dracut/modules.d/`. `catnipctl snapshots capture` warns when the initramfs it captures has no hook. Snapper snapshots of `/` in `/.snapshots` need no settings; anything else goes in `/etc/catnip/catnipctl.toml`:
+With the `systemd` hook in `HOOKS`, use `sd-catnip-overlay` instead; dracut picks up its module (`90catnip-overlay`) by itself. `catnipctl snapshots capture` warns when the initramfs it captures has no hook. Snapper snapshots of `/` in `/.snapshots` need no settings; anything else goes in `/etc/catnip/catnipctl.toml`:
 
 ```toml
 [snapshots]
@@ -243,7 +244,7 @@ cargo xtask build --release     # target/xtask/x86_64-release/catnipx64.efi
 cargo xtask build --arch aarch64
 cargo xtask test                # unit tests, no_std builds, QEMU boot tests
 cargo xtask test graphics editor
-                                # only those QEMU tests (menu, safe-mode, graphics, theme, linux, editor, snapshots)
+                                # only those QEMU tests (menu, safe-mode, persistence, graphics, theme, linux, editor, snapshots)
 cargo xtask lint                # rustfmt check + Clippy (host and UEFI targets)
 cargo xtask fuzz --time 60      # fuzz the parsers and the editor, a minute each (needs nightly and cargo-fuzz)
 cargo xtask fonts               # remake the embedded fonts from installed Inter and Noto Sans Mono
@@ -259,11 +260,12 @@ CATNIP_BLESS=1 cargo test -p catnip-preview --test golden
 
 Without `--config`, `cargo xtask run` writes a `catnip.toml` that turns on the serial log and, with `--kernel`, adds a `linux` entry. The default initramfs is a test one whose `/init` prints the command line and the initrds it received, then powers off. Pass `--initrd PATH` for your own and `--cmdline TEXT` to replace the default `console=tty0 console=ttyS0`.
 
-`cargo xtask test` boots QEMU nine times, with copies of Catnip standing in for Windows, a UKI and a kernel (each reports where it was loaded from and with which options). The menu, graphics, Linux and snapshots tests have a display adapter, so the menu is in graphics; the safe-mode and editor tests have none, so it is in text:
+`cargo xtask test` boots QEMU ten times, with copies of Catnip standing in for Windows, a UKI and a kernel (each reports where it was loaded from and with which options). The menu, graphics, Linux and snapshots tests have a display adapter, so the menu is in graphics; the safe-mode and editor tests have none, so it is in text:
 
 - **Menu**: a disk with an ESP and an XBOOTLDR partition, at the resolution `display.resolution` names, manual entries (one a sub-entry with a hotkey), BLS entries (a duplicate, one out of tries, one broken), a UKI, Windows and a hidden EFI shell. It checks the order of the menu and the editor on the broken entry: a typo warning, Tab completion, a preset chip, and Ctrl+P to fix its kernel path before booting it. It checks the error dialog for a kernel that is not an EFI image, boots the UKI with an edited command line, throws an edit away, chainloads the XBOOTLDR entry and "Windows" in turn, and shuts down.
 - **Graphics** (the M4 gate), on a release build, at 1920x1080 and at 2560x1600: the first frame must come within 300 ms of Catnip starting, and at 1920x1080 each key's frame within 16 ms (with KVM; under TCG the times are only printed). Screenshots over QMP check the frame's size and background and that Down moves the selection one row.
 - **Theme**: a theme on the ESP extends the grid and `[theme_overrides]` recolours it; the arrows move through the grid and down to the tools and back, and a screenshot shows the overridden accent. A second disk's theme has a syntax error, which is reported with its line while the built-in default draws the menu.
+- **Persistence** (M7): copies of Catnip chainload one another in one QEMU, sharing its NVRAM. `@saved` picks the entry booted last; `D` makes the UKI the default, which wins over `@saved`; a command line saved with Ctrl+S reaches the next boots without the editor. Booting a BLS entry with a boot counter renames `counted+3-0.conf` to `counted+2-1.conf`, which the test checks on the disk image afterwards.
 - **Safe mode**: a `catnip.toml` with a syntax error is reported with its line, and the countdown boots the discovered default.
 - **Linux**: a hidden menu boots the BLS entry picked by a `default` glob without a key press or any graphics; the real kernel's `/init` checks the exact command line (from two `options` lines) and both initrds.
 - **Editor** (the M3 gate): an entry whose `root=PARTUUID=` has a typo gets a warning naming the disk's real root partition; the test fixes the typo in the editor and boots, and the kernel's `/init` checks it received the fixed line.
@@ -275,17 +277,38 @@ The initramfs hooks are tested on the host too (`cargo test -p catnipctl --test 
 
 The bundled themes are also checked on the host, frame by frame: `cargo test` draws each at the three preview sizes and compares the result with the PNGs in [crates/catnip-preview/tests/golden](crates/catnip-preview/tests/golden). A change meant to show is accepted by writing them again with `CATNIP_BLESS=1`; a failing run leaves the frame it drew next to the stored one as `*.actual.png`.
 
-`cargo xtask fuzz` runs the fuzz targets in `fuzz/` (TOML, `catnip.toml`, BLS, PE headers, os-release, versions, globs, command-line checks, the editor fed random keys, PNG, QOI and BMP images, TrueType and PSF fonts, `theme.toml` loaded, laid out and drawn, and the snapshot manifest); CI fuzzes them on every change to `catnip-core` or `catnip-ui` and every night.
+`cargo xtask fuzz` runs the fuzz targets in `fuzz/` (TOML, `catnip.toml`, BLS, PE headers, os-release, versions, globs, command-line checks, the editor fed random keys, PNG, QOI and BMP images, TrueType and PSF fonts, `theme.toml` loaded, laid out and drawn, the snapshot manifest, and the EFI variables the OS can write); CI fuzzes them on every change to `catnip-core` or `catnip-ui` and every night.
 
 Under `cargo xtask run`, the serial port is on your terminal: log lines appear there, and keys typed there reach the firmware. Everything else goes after `--`, straight to QEMU, for example `cargo xtask run -- -smp 4`.
 
-## Trying it on a real machine
+## Installing
 
-Kernels must sit on a FAT volume: the ESP (Arch's layout with the ESP at `/boot`) or an XBOOTLDR partition. BLS entries written by `kernel-install` or for systemd-boot are picked up as they are. Install Catnip as an extra boot entry and boot it once with `BootNext`, so that your current bootloader stays the default and the next reboot goes back to it whatever happens. Secure Boot must be off; signing comes in M8.
+On Arch, the AUR package [`catnip-git`](packaging/aur/catnip-git/PKGBUILD) builds Catnip and `catnipctl` and installs them with the pacman hooks, the snapper plugin and the initramfs hooks; `makepkg -si` in that folder builds the latest commit on GitHub. A package never touches the ESP. `catnipctl install` does, once, and from then on the package's hook runs `catnipctl update` after every upgrade:
+
+```bash
+sudo catnipctl install --bootnext
+```
+
+That copies `catnipx64.efi` to `/EFI/catnip/` on the ESP (found at `/efi`, `/boot` or `/boot/efi`; or `--esp DIR`), adds a "Catnip" boot entry at the end of the firmware's boot order, and sets `BootNext`, so the next boot, and only that one, starts Catnip. Your current boot loader stays installed and first. Kernels must sit on a FAT volume: the ESP (Arch's layout with the ESP at `/boot`) or an XBOOTLDR partition; BLS entries written by `kernel-install` or for systemd-boot are picked up as they are. Secure Boot must be off; signing comes in M8. Check what Catnip will show before rebooting:
+
+```bash
+sudo catnipctl check
+```
+
+Once it boots your system as you want, make it the boot loader:
+
+```bash
+sudo catnipctl install --set-first
+```
+
+The old boot loader stays in the boot order, after Catnip, and the firmware's boot menu still reaches it. `--removable` also installs Catnip as `/EFI/BOOT/BOOTX64.EFI`, for firmware that forgets boot entries (it replaces whatever is there), and `--no-nvram` only copies the files. Without the package, build it and pass the binary:
 
 ```bash
 cargo xtask build --release
-sudo install -D -m 0644 target/xtask/x86_64-release/catnipx64.efi /boot/EFI/catnip/catnipx64.efi
+```
+
+```bash
+sudo cargo run --release -p catnipctl -- install --source target/xtask/x86_64-release/catnipx64.efi --bootnext
 ```
 
 Without BLS entries, write a `catnip.toml` like the one above to `/boot/EFI/catnip/catnip.toml`, with `options` holding your command line without `initrd=` arguments (Catnip passes initrds itself). This prints the running system's:
@@ -294,20 +317,34 @@ Without BLS entries, write a `catnip.toml` like the one above to `/boot/EFI/catn
 sed -E 's/(^| )(initrd|BOOT_IMAGE)=[^ ]*//g' /proc/cmdline
 ```
 
-M1's `/EFI/catnip/cmdline` file is no longer read; Catnip shows a warning while it is still there. Check the result before rebooting:
+`catnipctl status` shows the installed version, Secure Boot, what the last boot recorded and the menu the next boot will show.
 
-```bash
-sudo cargo run -p catnipctl -- check
+## The Boot Loader Interface
+
+Catnip implements systemd's [Boot Loader Interface](https://systemd.io/BOOT_LOADER_INTERFACE/): it tells the OS which loader booted it, from which ESP, which entry and how long each step took (`systemd-analyze` reads that), and it reads the variables the OS sets. The default entry is, first match wins:
+
+1. `LoaderEntryOneShot`, for the next boot only: `systemctl reboot --boot-loader-entry=ID`, `bootctl set-oneshot ID`, or `catnipctl entries oneshot ID`;
+2. `LoaderEntryDefault`: `bootctl set-default ID`, `catnipctl entries set-default ID`, or `D` in the menu on the selected entry;
+3. `boot.default` in `catnip.toml`, where `"@saved"` is the entry booted last;
+4. the first entry not out of boot tries.
+
+`systemctl reboot --boot-loader-menu=SECS` shows the menu on the next boot with that countdown (0 waits), and `bootctl set-timeout` overrides `boot.timeout` (`menu-force` waits, `menu-hidden` or 0 hides the menu, `menu-disabled` hides it with no key to open it). Ids are those `catnipctl entries` lists; a BLS entry's file name (`arch.conf`) works too.
+
+```text
+$ sudo catnipctl entries
+* arch          Arch Linux (6.12.4-arch1-1)  \vmlinuz-linux  [edited]
+  arch-lts      Arch Linux LTS               \vmlinuz-linux-lts
+  auto-windows  Windows Boot Manager         \EFI\Microsoft\Boot\bootmgfw.efi
+  ...
+
+Default: arch (LoaderEntryDefault)
 ```
 
-Create the boot entry without adding it to the boot order (`--create-only`), then boot it once. Replace the disk and partition with your ESP's, and `XXXX` with the number `efibootmgr` printed for Catnip:
+With `boot.counting = true`, Catnip does systemd's [Automatic Boot Assessment](https://systemd.io/AUTOMATIC_BOOT_ASSESSMENT/): a BLS entry or UKI named `arch+3-0.conf` has three tries; Catnip renames it to `arch+2-1.conf` before booting it (the only file it ever writes), and `systemd-bless-boot` removes the counter once the system reaches `boot-complete.target`. An entry out of tries goes last and is never the default on its own, so a broken update falls back to the previous kernel, and the snapshot from before the update is one key away. `kernel-install` adds the counter when `/etc/kernel/tries` holds a number.
 
-```bash
-sudo efibootmgr --create-only --disk /dev/nvme0n1 --part 1 --label Catnip --loader '\EFI\catnip\catnipx64.efi'
-```
-
-```bash
-sudo efibootmgr --bootnext XXXX
+```toml
+[boot]
+counting = true
 ```
 
 ## Layout
@@ -317,13 +354,13 @@ sudo efibootmgr --bootnext XXXX
 | `crates/catnip-core` | `no_std`: TOML parser, `catnip.toml`, BLS, PE and os-release readers, discovery, entry model, menu state machine, line editor and command-line checks, log ring buffer |
 | `crates/catnip-ui` | `no_std`: canvas, dirty-rectangle compositor, PNG/QOI/BMP decoding, TrueType and PSF text, the theme loader, widgets and layout, the graphical menu |
 | `crates/catnip-efi` | The UEFI binary, the only crate that talks to the firmware |
-| `crates/catnipctl` | Linux CLI: `check`, `snapshots sync \| capture \| list \| gc`, `rollback` (overrides from M7) |
+| `crates/catnipctl` | Linux CLI: `install`, `update`, `status`, `check`, `entries`, `overrides`, `snapshots sync \| capture \| list \| gc`, `rollback` |
 | `crates/catnip-preview` | Desktop theme previewer, and the golden-image tests |
 | `themes` | The built-in themes, `default-list` and `default-grid` |
 | `xtask` | Build, image, run and test tooling; the font subsetter |
 | `assets` | The embedded fonts (with their licences), logo and icons |
 | `initramfs` | The overlay hooks for read-only snapshots: mkinitcpio (busybox and systemd), dracut |
-| `packaging` | pacman hooks, the snapper plugin and systemd units that keep the snapshot menu in sync |
+| `packaging` | The AUR package; pacman hooks (update Catnip on the ESP, keep the snapshot menu in sync), the snapper plugin and systemd units |
 | `tests/linux-init.rs` | The test `/init` that the Linux boot test runs |
 | `fuzz` | cargo-fuzz targets for the parsers, with seed inputs |
 | `.github/workflows` | CI: lint, tests with QEMU, fuzzing |

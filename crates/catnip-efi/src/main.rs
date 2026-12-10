@@ -14,6 +14,12 @@
 //! any other EFI application by chainloading. A failed boot shows an error dialog and
 //! returns to the menu.
 //!
+//! It speaks the Boot Loader Interface ([`vars`]): it publishes what it is
+//! and what it booted, takes the default from `LoaderEntryOneShot`,
+//! `LoaderEntryDefault` or `@saved`, keeps command lines saved with Ctrl+S
+//! and the `d` key's default in NVRAM, and with `boot.counting` renames a
+//! boot-counted entry before booting it.
+//!
 //! On the host this crate compiles to a stub, so workspace-wide `cargo test`
 //! and `cargo clippy` keep working. Build the real thing with
 //! `cargo xtask build`.
@@ -46,6 +52,8 @@ mod theme_files;
 #[cfg(target_os = "uefi")]
 mod tui;
 #[cfg(target_os = "uefi")]
+mod vars;
+#[cfg(target_os = "uefi")]
 mod volume;
 
 #[cfg(not(target_os = "uefi"))]
@@ -61,12 +69,14 @@ mod app {
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use catnip_core::config::{self, EditorMode, Loaded};
+    use catnip_core::bli::{self, EntryVars, TimeoutVar};
+    use catnip_core::config::{self, DefaultEntry, EditorMode, Loaded};
     use catnip_core::diag::Problem;
     use catnip_core::discover::{self, Context};
     use catnip_core::editor::{self, Field};
     use catnip_core::entry::{EfiPath, Entry, EntryKind};
     use catnip_core::menu::{self, EditorEvent, Menu, Redraw, SnapshotEvent, Start, Update};
+    use catnip_core::overrides::Overrides;
     use catnip_core::present;
     use log::{info, warn};
     use uefi::proto::loaded_image::LoadedImage;
@@ -76,8 +86,13 @@ mod app {
     use crate::gop::Gop;
     use crate::input::{self, Event, Events, TICK};
     use crate::tui::Tui;
+    use crate::vars::{self, Ns};
     use crate::volume::{self, FileError};
     use crate::{boot as boot_paths, clock, logger};
+
+    /// `catnipctl update` finds the version of an installed Catnip by this.
+    /// `efi_main` touches it, or the linker would drop it.
+    static VERSION_MARKER: &str = concat!("catnip-version:", env!("CARGO_PKG_VERSION"), "\0");
 
     /// Where M1 read the kernel command line from; `catnip.toml` replaced it.
     const OLD_CMDLINE: &str = "/EFI/catnip/cmdline";
@@ -85,6 +100,8 @@ mod app {
     #[uefi::entry]
     fn efi_main() -> Status {
         clock::init();
+        let init_us = clock::since_reset_us();
+        core::hint::black_box(VERSION_MARKER);
         logger::init();
         info!("Catnip {} starting", catnip_core::VERSION);
         // UEFI arms a 5-minute watchdog before starting us. Disable it while
@@ -127,12 +144,44 @@ mod app {
             firmware_setup: boot_paths::firmware_setup_supported(),
             own_path: image.path.as_ref(),
         };
-        let found = discover::discover(&volume::Volumes, &context);
+        let mut found = discover::discover(&volume::Volumes, &context);
         problems.extend(found.problems);
-        let chosen = discover::choose_default(&found.entries, &config.boot.default, None);
-        if let Some(warning) = chosen.warning {
-            problems.push(Problem::warning(config::FILE, config.boot.default_pos, warning));
+        let mut overrides = load_overrides(&mut found.entries);
+        publish(&image, &config, &found.entries, init_us);
+
+        // The OS's say over this boot (DESIGN.md, Default entry resolution):
+        // the one-shot variables are good for one boot, so they go now.
+        let entry_vars = EntryVars {
+            oneshot: vars::get_str(Ns::Loader, bli::LOADER_ENTRY_ONESHOT),
+            default: vars::get_str(Ns::Loader, bli::LOADER_ENTRY_DEFAULT),
+            last_booted: vars::get_str(Ns::Loader, bli::LOADER_ENTRY_LAST_BOOTED),
+        };
+        if entry_vars.oneshot.is_some() {
+            vars::delete(Ns::Loader, bli::LOADER_ENTRY_ONESHOT);
         }
+        let timeout_var = |name| vars::get_str(Ns::Loader, name).and_then(|text| TimeoutVar::parse(&text));
+        let timeout_oneshot = timeout_var(bli::LOADER_CONFIG_TIMEOUT_ONESHOT);
+        if timeout_oneshot.is_some() {
+            vars::delete(Ns::Loader, bli::LOADER_CONFIG_TIMEOUT_ONESHOT);
+        }
+        let timing = bli::timing(&config.boot, timeout_var(bli::LOADER_CONFIG_TIMEOUT), timeout_oneshot);
+        if let Some(from) = timing.from {
+            info!("{from}: menu {:?}, timeout {:?}", timing.menu, timing.timeout);
+        }
+        let (chosen, source) = bli::choose_default(&found.entries, &config.boot.default, &entry_vars);
+        if let Some(warning) = chosen.warning {
+            let (file, pos) = if warning.starts_with("boot.default") {
+                (config::FILE, config.boot.default_pos)
+            } else {
+                ("EFI variables", None)
+            };
+            problems.push(Problem::warning(file, pos, warning));
+        }
+        let source = match source {
+            bli::Source::OneShot => "oneshot",
+            bli::Source::EfiDefault => "efi",
+            bli::Source::Config => "config",
+        };
         for entry in &found.entries {
             info!("entry {}: {}", entry.id, entry.title);
         }
@@ -141,8 +190,7 @@ mod app {
             logger::test_event(&format!("problem {}", problem_event(problem)));
         }
 
-        let start =
-            menu::start(config.boot.menu, config.boot.timeout, config.boot.hidden_grace_ms, chosen.index.is_some());
+        let start = menu::start(timing.menu, timing.timeout, timing.grace_ms, chosen.index.is_some());
         let state = if safe_mode {
             "safe-mode"
         } else if problems.is_empty() {
@@ -152,7 +200,7 @@ mod app {
         };
         let options = menu::Options {
             default: chosen.index,
-            timeout_ms: config.boot.timeout.as_ms(),
+            timeout_ms: timing.timeout.as_ms(),
             bindings: config.keys.clone(),
             problems,
             safe_mode,
@@ -167,7 +215,7 @@ mod app {
         let default_id = menu.default_entry().map_or("none", |e| e.id.as_str());
         // The load options go last: they may hold spaces.
         logger::test_event(&format!(
-            "ready image={} config={state} entries={} default={default_id} options={}",
+            "ready image={} config={state} entries={} default={default_id} default-from={source} options={}",
             image.path.as_ref().map_or("?", EfiPath::as_str),
             ids.join(","),
             image.options.as_deref().unwrap_or_default()
@@ -204,6 +252,7 @@ mod app {
                         Event::Tick => (menu.on_tick(TICK.as_millis() as u64), None),
                     };
                     apply(ui, &mut menu, update);
+                    persist(&mut menu, update, &mut overrides);
                     // Key press to updated frame, for the tests.
                     if let Some(at) = key_at {
                         logger::test_event(&format!("frame us={}", clock::now_us() - at));
@@ -220,6 +269,7 @@ mod app {
                 info!("booting {} ({})", entry.id, entry.title);
             }
             logger::test_event(&format!("boot id={}{}", entry.id, if edited { " edited" } else { "" }));
+            before_boot(&entry, &config);
             if let Some(ui) = &mut ui {
                 ui.before_boot();
             }
@@ -284,6 +334,7 @@ mod app {
             });
             ui.draw(menu, Redraw { all: true, ..Redraw::default() });
             let at = clock::now_us();
+            vars::set_volatile_str(bli::LOADER_TIME_MENU_USEC, &format!("{}", clock::since_reset_us()));
             info!("menu drawn at {at} us");
             logger::test_event(&format!("frame first us={at}"));
             ui
@@ -404,6 +455,127 @@ mod app {
             }
             EntryKind::Uki { cmdline, .. } => format!("command line `{}`", cmdline.as_deref().unwrap_or_default()),
             _ => String::new(),
+        }
+    }
+
+    /// The saved command lines, put in place of their entries' own. Those
+    /// whose entry is gone are dropped, and the variable rewritten.
+    fn load_overrides(entries: &mut [Entry]) -> Overrides {
+        let mut overrides =
+            vars::get(Ns::Catnip, catnip_core::overrides::VAR).map(|data| Overrides::parse(&data)).unwrap_or_default();
+        let gone = overrides.prune(entries);
+        for id in &gone {
+            warn!("dropping the saved command line of {id}: there is no such entry any more");
+        }
+        if !gone.is_empty() {
+            store_overrides(&overrides);
+        }
+        overrides.apply(entries);
+        for (id, line) in overrides.iter() {
+            info!("saved command line for {id}: {line}");
+            logger::test_event(&format!("override id={id} line={line}"));
+        }
+        overrides
+    }
+
+    fn store_overrides(overrides: &Overrides) {
+        let data = overrides.to_bytes();
+        if data.is_empty() {
+            vars::delete(Ns::Catnip, catnip_core::overrides::VAR);
+        } else {
+            vars::set_persistent(Ns::Catnip, catnip_core::overrides::VAR, &data);
+        }
+    }
+
+    /// Tells the OS who booted it and what there was to boot (DESIGN.md,
+    /// Boot Loader Interface variables).
+    fn publish(image: &OwnImage, config: &config::Config, entries: &[Entry], init_us: u64) {
+        vars::set_volatile_str(bli::LOADER_INFO, &format!("Catnip {}", catnip_core::VERSION));
+        let vendor = format!("{}", system::firmware_vendor());
+        vars::set_volatile_str(bli::LOADER_FIRMWARE_INFO, &bli::firmware_info(&vendor, system::firmware_revision()));
+        let uefi = system::uefi_revision();
+        vars::set_volatile_str(bli::LOADER_FIRMWARE_TYPE, &bli::firmware_type(uefi.major(), uefi.minor()));
+        let esp = volume::volumes().into_iter().find(|v| v.role == discover::Role::Esp).and_then(|v| v.partuuid);
+        if let Some(partuuid) = esp {
+            vars::set_volatile_str(bli::LOADER_DEVICE_PART_UUID, &format!("{partuuid}"));
+        }
+        if let Some(path) = &image.path {
+            vars::set_volatile_str(bli::LOADER_IMAGE_IDENTIFIER, path.as_str());
+        }
+        vars::set_volatile_str(bli::LOADER_TIME_INIT_USEC, &format!("{init_us}"));
+        let features = bli::feature::supported(config.boot.counting);
+        vars::set_volatile(Ns::Loader, bli::LOADER_FEATURES, &features.to_le_bytes());
+        vars::set_volatile(Ns::Loader, bli::LOADER_ENTRIES, &bli::encode_list(entries.iter().map(|e| e.id.as_str())));
+        if vars::set_persistent(Ns::Catnip, bli::CATNIP_VERSION, &bli::encode_str(catnip_core::VERSION)) {
+            info!("first start of Catnip {}", catnip_core::VERSION);
+        }
+    }
+
+    /// Stores what a key asked to keep: the default (`d`), a saved
+    /// command line (Ctrl+S).
+    fn persist(menu: &mut Menu, update: Update, overrides: &mut Overrides) {
+        if let Some(index) = update.set_default {
+            let id = menu.entries()[index].id.clone();
+            vars::set_persistent(Ns::Loader, bli::LOADER_ENTRY_DEFAULT, &bli::encode_str(id.as_str()));
+            info!("{}: {id}", bli::LOADER_ENTRY_DEFAULT);
+            logger::test_event(&format!("set-default id={id}"));
+        }
+        if let Some(change) = menu.take_override_change() {
+            match change.apply_to(overrides) {
+                Ok(_) => {
+                    store_overrides(overrides);
+                    match &change.cmdline {
+                        Some(line) => info!("saved the command line of {}: {line}", change.id),
+                        None => info!("forgot the saved command line of {}", change.id),
+                    }
+                    logger::test_event(&format!(
+                        "override-saved id={} line={}",
+                        change.id,
+                        change.cmdline.as_deref().unwrap_or("(original)")
+                    ));
+                }
+                Err(e) => warn!("not saved: {e}"),
+            }
+        }
+    }
+
+    /// What the variables and the boot-counting rename record of a boot,
+    /// just before it.
+    fn before_boot(entry: &Entry, config: &config::Config) {
+        vars::set_volatile_str(bli::LOADER_ENTRY_SELECTED, entry.id.as_str());
+        if config.boot.default == DefaultEntry::Saved
+            && let Some(id) = bli::saved_id(entry)
+            && vars::set_persistent(Ns::Loader, bli::LOADER_ENTRY_LAST_BOOTED, &bli::encode_str(id))
+        {
+            info!("{}: {id}", bli::LOADER_ENTRY_LAST_BOOTED);
+        }
+        if config.boot.counting
+            && let Some((path, name)) = bli::counted_rename(entry)
+        {
+            count_boot(entry, &path, &name);
+        }
+    }
+
+    /// Automatic Boot Assessment: one try fewer before booting
+    /// (DESIGN.md, Boot counting). A failed rename is logged and the entry
+    /// boots all the same.
+    fn count_boot(entry: &Entry, path: &EfiPath, name: &str) {
+        let vref = match &entry.kind {
+            EntryKind::Linux { volume, .. } | EntryKind::Uki { volume, .. } | EntryKind::Efi { volume, .. } => {
+                volume.clone()
+            }
+            _ => return,
+        };
+        let renamed = volume::resolve(&vref, path).and_then(|handle| volume::rename(handle, path, name));
+        match renamed {
+            Ok(()) => {
+                let dir = &path.as_str()[..path.as_str().len() - path.file_name().len()];
+                let new_path = format!("{dir}{name}");
+                info!("boot counting: {path} is now {new_path}");
+                vars::set_volatile_str(bli::LOADER_BOOT_COUNT_PATH, &new_path);
+                logger::test_event(&format!("boot-count from={path} to={new_path}"));
+            }
+            Err(e) => warn!("boot counting: cannot rename {path} to {name}: {e}"),
         }
     }
 

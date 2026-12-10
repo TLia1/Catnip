@@ -307,6 +307,37 @@ pub fn read_text(volume: Handle, path: &EfiPath, max: usize) -> Result<String, F
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Renames `path` to `new_name` in the same directory: the boot-counting
+/// rename, the only file write Catnip ever makes (DESIGN.md, Boot counting).
+pub fn rename(volume: Handle, path: &EfiPath, new_name: &str) -> Result<(), FileError> {
+    let name = CString16::try_from(path.as_str()).map_err(|_| FileError::BadPath)?;
+    let new_name16 = CString16::try_from(new_name).map_err(|_| FileError::BadPath)?;
+    let mut fs = open_shared::<SimpleFileSystem>(volume)?;
+    let mut root = fs.open_volume()?;
+    let mut file = root
+        .open(&name, FileMode::ReadWrite, FileAttribute::empty())?
+        .into_regular_file()
+        .ok_or(FileError::NotAFile)?;
+    let info = file.get_boxed_info::<FileInfo>()?;
+    // FileInfo's header, the UCS-2 name and its NUL, and room to align.
+    let mut storage = alloc::vec![0u8; 96 + 2 * (new_name16.num_chars() + 1) + 8];
+    let offset = storage.as_ptr().align_offset(8);
+    let new_info = FileInfo::new(
+        &mut storage[offset..],
+        info.file_size(),
+        info.physical_size(),
+        *info.create_time(),
+        *info.last_access_time(),
+        *info.modification_time(),
+        info.attribute(),
+        &new_name16,
+    )
+    .map_err(|_| FileError::BadPath)?;
+    file.set_info(new_info)?;
+    file.flush()?;
+    Ok(())
+}
+
 /// Opens `path` read-only and runs `f` on it while the volume is open.
 fn with_file<T>(
     volume: Handle,

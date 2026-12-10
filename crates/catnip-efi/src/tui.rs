@@ -292,7 +292,7 @@ impl Tui {
             if let Some(subtitle) = &entry.subtitle {
                 parts.push((format!("  {subtitle}"), Color::DarkGray));
             }
-            if let Some(count) = present::snapshot_count(entry) {
+            if let Some(count) = present::note(entry) {
                 parts.push((format!("  {count}"), Color::DarkGray));
             }
             if entry.is_bad() {

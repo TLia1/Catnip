@@ -246,14 +246,23 @@ pub enum Outcome {
     Stay { changed: bool },
     /// Boot the edited entry, once.
     Boot,
+    /// Save the command line for later boots (Ctrl+S), then boot.
+    Save,
     /// Throw the edits away and go back to the menu.
     Cancel,
 }
 
 const STAY: Outcome = Outcome::Stay { changed: false };
 
-/// Shown for Ctrl+S until saved overrides arrive (M7).
-pub const NO_SAVE: &str = "Saving an edit for later boots is not available yet; Enter boots this line once.";
+/// Shown for Ctrl+S where nothing can be saved: on a snapshot.
+pub const NO_SAVE: &str = "A snapshot's command line cannot be saved; Enter boots this line once.";
+/// Shown for Ctrl+S with the kernel or initrd paths edited.
+pub const NO_SAVE_PATHS: &str =
+    "Only the command line can be saved: Ctrl+R reverts the paths, or Enter boots everything once.";
+/// Shown for Ctrl+O on an entry without a saved command line.
+pub const NO_ORIGINAL: &str = "This entry has no saved command line; this is its own.";
+/// Shown for Ctrl+O, which puts the entry's own command line back.
+pub const ORIGINAL: &str = "The entry's own command line: Ctrl+S saves it, which forgets the saved one.";
 /// Shown for the first Esc when there are edits to lose.
 pub const DISCARD: &str = "Esc again throws the edits away; Enter boots them.";
 /// Shown for F2 on a Unified Kernel Image.
@@ -287,6 +296,11 @@ pub struct Editor {
     /// serial terminal's unrecognised escape sequence (Home, say) arrives as
     /// a lone Esc, which must not lose the user's work.
     discarding: bool,
+    /// Ctrl+S may save the command line (not on a snapshot).
+    can_save: bool,
+    /// The entry's own command line, when a saved one replaced it: Ctrl+O
+    /// brings it back.
+    original: Option<String>,
 }
 
 impl Editor {
@@ -323,9 +337,24 @@ impl Editor {
             width: 76,
             listed: None,
             discarding: false,
+            can_save: false,
+            original: None,
         };
         editor.recheck();
         Some(editor)
+    }
+
+    /// Lets Ctrl+S save the command line; `original` is the entry's own
+    /// line if a saved one replaced it, for Ctrl+O.
+    pub fn allow_saving(&mut self, original: Option<String>) {
+        self.can_save = true;
+        self.original = original;
+    }
+
+    /// The entry's own command line, if a saved one is in use.
+    #[must_use]
+    pub fn original(&self) -> Option<&str> {
+        self.original.as_deref()
     }
 
     /// The entry's index in the menu.
@@ -440,8 +469,26 @@ impl Editor {
                 return Outcome::Boot;
             }
             Key::Ctrl('s') => {
-                self.message = Some(NO_SAVE.into());
-                return STAY;
+                if !self.can_save {
+                    self.message = Some(NO_SAVE.into());
+                    return STAY;
+                }
+                if self.kernel.is_modified() || self.initrds.is_modified() {
+                    self.message = Some(NO_SAVE_PATHS.into());
+                    return STAY;
+                }
+                return Outcome::Save;
+            }
+            Key::Ctrl('o') => {
+                let Some(original) = self.original.clone() else {
+                    self.message = Some(NO_ORIGINAL.into());
+                    return STAY;
+                };
+                let changed = self.cmdline.set_text(&original) == EditorAction::Changed;
+                self.focus = Field::Cmdline;
+                let outcome = self.changed(changed);
+                self.message = Some(ORIGINAL.into());
+                return outcome;
             }
             // Ctrl+P too: serial terminals send F2 in ways not every
             // firmware decodes, but a control code always gets through.
@@ -1107,15 +1154,41 @@ mod tests {
     }
 
     #[test]
-    fn ukis_have_no_paths_to_edit_and_nothing_saves_yet() {
+    fn ukis_have_no_paths_to_edit() {
         let mut e = open(&uki(None, Some("x")));
         e.handle(Key::Function(2));
         assert!(!e.advanced());
         assert_eq!(e.message(), Some(UKI_PATHS));
-        e.handle(Key::Ctrl('s'));
-        assert_eq!(e.message(), Some(NO_SAVE));
         e.handle(Key::Left);
         assert_eq!(e.message(), None, "any key clears the message");
+    }
+
+    #[test]
+    fn saving() {
+        // Not allowed (a snapshot): Ctrl+S explains.
+        let mut e = open(&linux("root=/dev/sda2 quiet"));
+        assert_eq!(e.handle(Key::Ctrl('s')), STAY);
+        assert_eq!(e.message(), Some(NO_SAVE));
+
+        let mut e = open(&linux("root=/dev/sda2 quiet"));
+        e.allow_saving(None);
+        assert_eq!(e.handle(Key::Ctrl('o')), STAY);
+        assert_eq!(e.message(), Some(NO_ORIGINAL));
+        // Edited paths cannot be saved.
+        press(&mut e, &[Key::Function(2), Key::Up, Key::Up, Key::Char('x')]);
+        assert_eq!(e.handle(Key::Ctrl('s')), STAY);
+        assert_eq!(e.message(), Some(NO_SAVE_PATHS));
+        e.handle(Key::Ctrl('z'));
+        assert_eq!(e.handle(Key::Ctrl('s')), Outcome::Save);
+
+        // A saved line is in use: Ctrl+O brings the entry's own back, undoably.
+        let mut e = open(&linux("root=/dev/sda2 quiet nomodeset"));
+        e.allow_saving(Some("root=/dev/sda2 quiet".into()));
+        assert_eq!(e.handle(Key::Ctrl('o')), Outcome::Stay { changed: true });
+        assert_eq!(e.line(Field::Cmdline).text(), "root=/dev/sda2 quiet");
+        assert_eq!(e.message(), Some(ORIGINAL));
+        e.handle(Key::Ctrl('z'));
+        assert_eq!(e.line(Field::Cmdline).text(), "root=/dev/sda2 quiet nomodeset");
     }
 
     #[test]

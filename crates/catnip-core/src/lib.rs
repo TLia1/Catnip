@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+pub mod bli;
 pub mod bls;
 pub mod cmdline;
 pub mod config;
@@ -29,6 +30,7 @@ pub mod key;
 pub mod logring;
 pub mod menu;
 pub mod osrel;
+pub mod overrides;
 pub mod params;
 pub mod pe;
 pub mod present;

@@ -1,16 +1,21 @@
 //! `catnipctl`: manage the Catnip bootloader from Linux.
 //!
-//! M2 brought `check`, M6 `snapshots` and `rollback`; the other commands
-//! (install, overrides…) arrive with the milestones that need them. See
-//! `docs/DESIGN.md`, Tooling.
+//! `install`, `update`, `status`, `check`, `entries`, `overrides`,
+//! `snapshots` and `rollback`. See `docs/DESIGN.md`, Tooling.
 
 #![forbid(unsafe_code)]
 
+mod boot_menu;
 mod check;
+mod efivars;
+mod entries;
+mod install;
+mod overrides;
 mod rollback;
 mod settings;
 mod sha256;
 mod snapshots;
+mod status;
 mod volumes;
 
 use std::process::ExitCode;
@@ -19,10 +24,16 @@ const USAGE: &str = "\
 usage: catnipctl COMMAND [ARGS]
 
 commands:
-  check      check catnip.toml and the boot entries (catnipctl check --help)
+  install    put Catnip on the ESP and give it a boot entry
+  update     replace Catnip on the ESP with the packaged one, if newer
+  status     the installed Catnip, the last boot, the next boot's menu
+  check      check catnip.toml and the boot entries
+  entries    list the entries; set the default or the next boot's entry
+  overrides  list, clear or promote command lines saved from the editor
   snapshots  sync, capture, list or gc the snapshots Catnip boots
-             (catnipctl snapshots --help)
-  rollback   make a snapshot the system again (catnipctl rollback --help)
+  rollback   make a snapshot the system again
+
+Each command has --help.
 
   --version  print the version
 ";
@@ -73,6 +84,17 @@ fn main() -> ExitCode {
             };
             done("snapshots", snapshots::run(&options))
         }
+        Some("install") => {
+            simple(&args, install::INSTALL_USAGE, "install", |a| install::install(&install::Options::parse(a, false)?))
+        }
+        Some("update") => {
+            simple(&args, install::UPDATE_USAGE, "update", |a| install::update(&install::Options::parse(a, true)?))
+        }
+        Some("status") => simple(&args, status::USAGE, "status", |a| status::run(&status::parse(a)?)),
+        Some("entries") => simple(&args, entries::USAGE, "entries", |a| entries::run(&entries::Options::parse(a)?)),
+        Some("overrides") => {
+            simple(&args, overrides::USAGE, "overrides", |a| overrides::run(&overrides::Options::parse(a)?))
+        }
         Some("rollback") => {
             if args[1..].iter().any(|a| a == "--help" || a == "-h") {
                 print!("{}", rollback::USAGE);
@@ -106,4 +128,13 @@ fn done(command: &str, result: Result<(), String>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// A command whose arguments `run` parses: `--help` prints `usage`.
+fn simple(args: &[String], usage: &str, command: &str, run: impl FnOnce(&[String]) -> Result<(), String>) -> ExitCode {
+    if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+        print!("{usage}");
+        return ExitCode::SUCCESS;
+    }
+    done(command, run(&args[1..]))
 }

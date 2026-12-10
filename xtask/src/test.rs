@@ -4,7 +4,8 @@
 //! Each disk carries a `catnip.toml` with `debug.test_events`, so Catnip
 //! prints `CATNIP:EVENT …` lines on serial (`problem`, `ready`, `theme`,
 //! `display`, `frame`, `key`, `select`, `editor`, `editor-warnings`,
-//! `editor-cancel`, `boot`, `boot-failed`); the tests wait for them and type keys back
+//! `editor-cancel`, `boot`, `boot-failed`, `set-default`, `override`,
+//! `override-saved`, `boot-count`); the tests wait for them and type keys back
 //! through the serial console, where OVMF's terminal driver turns VT100
 //! sequences and control codes into key presses. Copies of Catnip stand in
 //! for Windows, a UKI and a kernel: chainloading one starts another Catnip,
@@ -37,6 +38,11 @@
 //!   two dimensions and down into the tools' row and back, and a
 //!   screenshot shows the override's accent. A theme with a syntax error is
 //!   reported with its line and replaced by the built-in default.
+//! - **Persistence**, M7's in QEMU: chainloaded Catnips share one NVRAM.
+//!   `@saved` follows the entry booted last, `d` sets `LoaderEntryDefault`
+//!   (which wins over it), and a command line saved with Ctrl+S reaches
+//!   the next boots unedited. A boot-counted BLS entry is renamed before
+//!   it boots, which the test checks on the disk image.
 //! - **Safe mode**: a `catnip.toml` with a syntax error still gets its
 //!   `[debug]` settings, reports the error with line and column, and the
 //!   discovered default boots when the countdown ends.
@@ -92,6 +98,7 @@ const BACKSPACE: &[u8] = b"\x08";
 /// sequence differently (some split `ESC O Q` into three keys), while a
 /// control code reads the same everywhere.
 const CTRL_P: &[u8] = b"\x10";
+const CTRL_S: &[u8] = b"\x13";
 const CTRL_U: &[u8] = b"\x15";
 const CTRL_W: &[u8] = b"\x17";
 
@@ -105,7 +112,7 @@ const DEBUG: &str = "[debug]\nserial = true\ntest_events = true\n";
 const CONFIG_PATH: &str = "EFI/catnip/catnip.toml";
 
 /// The QEMU tests, by the names `cargo xtask test NAME…` takes.
-const QEMU_TESTS: &[&str] = &["menu", "safe-mode", "graphics", "theme", "linux", "editor", "snapshots"];
+const QEMU_TESTS: &[&str] = &["menu", "safe-mode", "persistence", "graphics", "theme", "linux", "editor", "snapshots"];
 
 pub fn run(args: &TestArgs) -> Result<ExitCode> {
     for name in &args.tests {
@@ -134,6 +141,9 @@ pub fn run(args: &TestArgs) -> Result<ExitCode> {
     }
     if wanted("safe-mode") {
         safe_mode_test(&efi).context("QEMU safe-mode test")?;
+    }
+    if wanted("persistence") {
+        persistence_test(&efi).context("QEMU persistence test")?;
     }
     if wanted("graphics") {
         graphics_test().context("QEMU graphics test")?;
@@ -328,6 +338,102 @@ fn menu_test(efi: &Path) -> Result<()> {
     vm.expect("CATNIP:EVENT boot id=shutdown", STEP_TIMEOUT)?;
     vm.expect_clean_exit()?;
     eprintln!("xtask: menu: config, BLS, UKI, XBOOTLDR, editor, hotkey, error dialog, chainload and shutdown work");
+    Ok(())
+}
+
+const PERSISTENCE_CONFIG: &str = r#"
+[boot]
+timeout = -1
+default = "@saved"
+counting = true
+
+[discovery]
+hide = ["auto-*"]
+
+[[entry]]
+id = "first"
+title = "First"
+efi = "/EFI/test/a.efi"
+"#;
+
+/// M7, as far as QEMU goes: what one boot leaves in NVRAM, the next
+/// reads. Copies of Catnip chainload each other within one QEMU, so they
+/// share its variable store: `@saved` follows the entry booted last, `d`
+/// sets `LoaderEntryDefault`, which wins over it, and a command line saved
+/// with Ctrl+S is used by later boots without the editor. Booting a
+/// boot-counted BLS entry renames its file, which is checked on the disk
+/// image afterwards.
+fn persistence_test(efi: &Path) -> Result<()> {
+    let catnip = std::fs::read(efi)?;
+    let uki = pe::add_sections(
+        &catnip,
+        &[(".osrel", b"NAME=\"Catnip UKI\"\nID=catnip\n"), (".cmdline", b"catnip.test=embedded"), (".linux", b"-")],
+    )?;
+    let mut esp = image::catnip_files(efi, Arch::X86_64)?;
+    esp.extend(files(&[
+        (CONFIG_PATH, format!("{DEBUG}{PERSISTENCE_CONFIG}").as_bytes()),
+        ("EFI/test/a.efi", &catnip),
+        ("EFI/test/b.efi", &catnip),
+        ("loader/entries/counted+3-0.conf", b"title Counted\nlinux /EFI/test/b.efi\noptions catnip.test=counted\n"),
+        ("EFI/Linux/catnip-uki.efi", &uki),
+    ]));
+    let disk = image::write_disk_image(efi, "disk-persistence.img", &esp, None)?;
+    let mut vm = Vm::start(&disk, qemu::Display::Headless)?;
+
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(&ready, &["entries=first,catnip-uki.efi,counted,", "default=first", "default-from=config"])?;
+    eprintln!("xtask: persistence: booting the boot-counted entry");
+    vm.select("counted")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=counted", STEP_TIMEOUT)?;
+    vm.expect(
+        r"CATNIP:EVENT boot-count from=\loader\entries\counted+3-0.conf to=\loader\entries\counted+2-1.conf",
+        STEP_TIMEOUT,
+    )?;
+
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(
+        &ready,
+        &[r"image=\EFI\test\b.efi", "default=counted", "default-from=config", "options=catnip.test=counted"],
+    )?;
+    eprintln!("xtask: persistence: @saved chose it; now `d` on the UKI, and a command line saved for it");
+    vm.press_to(UP, "catnip-uki.efi")?;
+    vm.send(b"d")?;
+    vm.expect("CATNIP:EVENT set-default id=catnip-uki.efi", STEP_TIMEOUT)?;
+    vm.send(b"e")?;
+    vm.expect("CATNIP:EVENT editor id=catnip-uki.efi line=catnip.test=embedded", STEP_TIMEOUT)?;
+    vm.send(CTRL_U)?;
+    vm.send(b"catnip.test=saved")?;
+    vm.send(CTRL_S)?;
+    vm.expect("CATNIP:EVENT override-saved id=catnip-uki.efi line=catnip.test=saved", STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT boot id=catnip-uki.efi edited", STEP_TIMEOUT)?;
+
+    vm.expect("CATNIP:EVENT override id=catnip-uki.efi line=catnip.test=saved", READY_TIMEOUT)?;
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(
+        &ready,
+        &[
+            r"image=\EFI\Linux\catnip-uki.efi",
+            "default=catnip-uki.efi",
+            "default-from=efi",
+            "options=catnip.test=saved",
+        ],
+    )?;
+    eprintln!("xtask: persistence: LoaderEntryDefault won; booting it again, unedited");
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=catnip-uki.efi", STEP_TIMEOUT)?;
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(&ready, &["default=catnip-uki.efi", "options=catnip.test=saved"])?;
+    vm.select("shutdown")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=shutdown", STEP_TIMEOUT)?;
+    vm.expect_clean_exit()?;
+
+    let names = image::esp_dir(&disk, "loader/entries")?;
+    if names != ["counted+2-1.conf"] {
+        bail!("after one counted boot, /loader/entries holds {names:?}, not counted+2-1.conf");
+    }
+    eprintln!("xtask: persistence: @saved, `d`, a saved command line and the boot-counting rename all persist");
     Ok(())
 }
 

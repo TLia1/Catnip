@@ -504,7 +504,7 @@ None of these checks blocks booting; each one is a warning line under the editor
 
 - Ctrl+S stores the line in an EFI variable `CatnipOverrides` under Catnip's own vendor GUID, as a map of entry id → command line.
 - The budget is 4 KiB in total: NVRAM space is small, and every write wears flash. Catnip writes only when the value changes.
-- Entries with an override get an `Edited` badge. The editor offers "reset to original", which deletes that override.
+- Entries with an override get an `edited` note. In the editor, Ctrl+O puts the original line back; saving it with Ctrl+S deletes the override.
 - If an entry id disappears (say, after a kernel update renamed its BLS file), its override is dropped and logged.
 - From Linux: `catnipctl overrides list | clear | promote <id>`. `promote` writes the fix into `catnip.toml` or the BLS file, then clears the variable.
 
@@ -863,7 +863,7 @@ First match wins: `LoaderEntryOneShot` → `LoaderEntryDefault` → `boot.defaul
 
 ### Catnip's own variables
 
-Generate one random vendor GUID with `uuidgen` before the first release and never change it.
+Catnip's vendor GUID is `fc5bb4a2-d358-4229-b701-c4f8d1c51ee2` (generated with `uuidgen -r`); it must never change.
 
 - `CatnipOverrides`: saved command-line edits (see the editor section).
 - `CatnipVersion`: last version that ran, used to show a "what's new" hint once.
@@ -971,7 +971,7 @@ Three programs surround the bootloader: `catnipctl` manages it from Linux, `catn
 | `catnipctl rollback NUMBER` | Makes a snapshot the root again (renaming subvolumes, or `snapper rollback` on the default-subvolume layout), restores its kernel, and resyncs snapshots |
 | `catnipctl doctor` | Checks ESP free space, store size, missing files, the overlay hook in the initramfs, Secure Boot keys |
 
-Install safety: `install` adds Catnip as an extra NVRAM entry and leaves the current bootloader and the boot order alone unless `--set-first` is passed.
+Install safety: `install` adds Catnip as an extra NVRAM entry at the end of the boot order, so the current bootloader stays first; `--bootnext` boots Catnip once, and `--set-first` makes it the default.
 
 ### Hooks
 

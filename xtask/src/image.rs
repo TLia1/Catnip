@@ -175,6 +175,31 @@ fn write_partition_table(disk: &mut File, disk_size: u64, partitions: &[Partitio
     Ok(ranges)
 }
 
+/// The names in `dir` on the ESP of the disk image at `disk`: for tests
+/// that check what Catnip wrote there.
+pub fn esp_dir(disk: &Path, dir: &str) -> Result<Vec<String>> {
+    let gpt = GptConfig::new().writable(false).open(disk).context("reading the GPT")?;
+    let esp = gpt
+        .partitions()
+        .values()
+        .find(|p| p.part_guid == ESP_PARTUUID)
+        .ok_or_else(|| anyhow!("no ESP in {}", disk.display()))?;
+    let (start, end) = (esp.first_lba * SECTOR, (esp.last_lba + 1) * SECTOR);
+    // fatfs may mark the volume clean on unmount: open it writable.
+    let mut file = OpenOptions::new().read(true).write(true).open(disk)?;
+    let volume = StdIoWrapper::new(StreamSlice::new(&mut file, start, end)?);
+    let fs = FileSystem::new(volume, FsOptions::new()).context("opening the ESP")?;
+    let mut names = Vec::new();
+    for entry in fs.root_dir().open_dir(dir)?.iter() {
+        let name = entry?.file_name();
+        if name != "." && name != ".." {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 type Esp<'a> = FileSystem<StdIoWrapper<StreamSlice<&'a mut File>>>;
 
 fn copy_into(fs: &Esp<'_>, dest: &str, contents: &[u8]) -> Result<()> {

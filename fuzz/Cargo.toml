@@ -115,3 +115,10 @@ path = "fuzz_targets/snapshots.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "variables"
+path = "fuzz_targets/variables.rs"
+test = false
+doc = false
+bench = false

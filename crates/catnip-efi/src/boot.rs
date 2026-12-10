@@ -228,6 +228,7 @@ fn start(image: Handle, path: &EfiPath) -> Failure {
         let _ = out.set_color(Color::LightGray, Color::Black);
         let _ = out.clear();
     });
+    crate::vars::set_volatile_str(catnip_core::bli::LOADER_TIME_EXEC_USEC, &format!("{}", clock::since_reset_us()));
     if let Err(e) = boot::set_watchdog_timer(WATCHDOG_SECS, WATCHDOG_CODE, None) {
         warn!("could not arm the watchdog: {e}");
     }

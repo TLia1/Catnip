@@ -1,0 +1,77 @@
+# Maintainer: Lia
+#
+# Builds the bootloader (catnipx64.efi) and catnipctl from the latest
+# commit. Installing the package never touches the ESP: run
+# `sudo catnipctl install` once, and the pacman hook keeps the ESP's copy
+# up to date from then on.
+
+pkgname=catnip-git
+_repo=Catnip
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='A UEFI boot manager themed from text files, with snapshot boot and a command-line editor'
+arch=('x86_64')
+url='https://github.com/TLia1/Catnip'
+license=('GPL-3.0-or-later')
+depends=('gcc-libs' 'glibc' 'e2fsprogs')
+makedepends=('git' 'rustup')
+optdepends=(
+  'snapper: boot snapper snapshots from the menu'
+  'btrfs-progs: catnipctl rollback'
+)
+provides=('catnip')
+conflicts=('catnip')
+install=catnip.install
+source=("git+$url.git")
+sha256sums=('SKIP')
+# The bootloader is linked for UEFI by rustc alone: makepkg's LTO and debug
+# flags are for ELF binaries.
+options=('!lto' '!debug')
+
+pkgver() {
+  cd "$_repo"
+  local version
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$_repo"
+  # rust-toolchain.toml installs the pinned toolchain and the UEFI targets.
+  cargo fetch --locked
+}
+
+build() {
+  cd "$_repo"
+  cargo build --frozen --release -p catnipctl
+  # makepkg's RUSTFLAGS are for the host; they must not reach the UEFI build.
+  env -u RUSTFLAGS cargo xtask build --release
+}
+
+check() {
+  cd "$_repo"
+  cargo test --frozen --release -p catnip-core -p catnipctl
+}
+
+package() {
+  cd "$_repo"
+  install -Dm0755 target/release/catnipctl -t "$pkgdir/usr/bin"
+  install -Dm0644 target/xtask/x86_64-release/catnipx64.efi -t "$pkgdir/usr/lib/catnip"
+  install -Dm0644 initramfs/systemd/catnip-overlay.service -t "$pkgdir/usr/lib/catnip"
+
+  local theme
+  for theme in themes/*/; do
+    install -Dm0644 "$theme"* -t "$pkgdir/usr/share/catnip/themes/$(basename "$theme")"
+  done
+
+  install -Dm0644 packaging/pacman/*.hook -t "$pkgdir/usr/share/libalpm/hooks"
+  install -Dm0755 packaging/snapper/50-catnip -t "$pkgdir/usr/lib/snapper/plugins"
+  install -Dm0644 packaging/systemd/catnip-snapshots-sync.{service,path} -t "$pkgdir/usr/lib/systemd/system"
+
+  install -Dm0644 initramfs/mkinitcpio/install/{catnip-overlay,sd-catnip-overlay} -t "$pkgdir/usr/lib/initcpio/install"
+  install -Dm0644 initramfs/mkinitcpio/hooks/catnip-overlay -t "$pkgdir/usr/lib/initcpio/hooks"
+  install -Dm0755 initramfs/dracut/90catnip-overlay/*.sh -t "$pkgdir/usr/lib/dracut/modules.d/90catnip-overlay"
+
+  install -Dm0644 README.md docs/DESIGN.md -t "$pkgdir/usr/share/doc/catnip"
+  install -Dm0644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+}

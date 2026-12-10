@@ -130,20 +130,28 @@ pub fn editor_hints(editor: &Editor) -> String {
     let paths = if editor.is_linux() { "  F2 paths" } else { "" };
     match editor.focus() {
         Field::Chips => "Space on/off  Left/Right choose  Up back  Enter boot  Esc cancel".into(),
-        Field::Cmdline => format!("Enter boot  Esc cancel  Tab complete{paths}  Ctrl+Z undo  Ctrl+R revert"),
+        Field::Cmdline => {
+            format!("Enter boot  Ctrl+S save  Esc cancel  Tab complete{paths}  Ctrl+Z undo  Ctrl+R revert")
+        }
         Field::Kernel | Field::Initrds => {
             format!("Enter boot  Esc cancel  Tab next{paths}  Ctrl+Z undo  Ctrl+R revert")
         }
     }
 }
 
-/// The note after an entry with snapshots: `3 snapshots`.
+/// The note after an entry's title: `edited` when a saved command line
+/// is in use, and how many snapshots it has: `edited, 3 snapshots`.
 #[must_use]
-pub fn snapshot_count(entry: &Entry) -> Option<String> {
-    match entry.snapshots.len() {
+pub fn note(entry: &Entry) -> Option<String> {
+    let edited = entry.original_cmdline.is_some().then_some(String::from("edited"));
+    let snapshots = match entry.snapshots.len() {
         0 => None,
         1 => Some("1 snapshot".into()),
         n => Some(format!("{n} snapshots")),
+    };
+    match (edited, snapshots) {
+        (Some(a), Some(b)) => Some(format!("{a}, {b}")),
+        (a, b) => a.or(b),
     }
 }
 
@@ -502,7 +510,7 @@ mod tests {
     #[test]
     fn snapshot_grid() {
         let mut menu = snapshot_menu(1);
-        assert_eq!(snapshot_count(&menu.entries()[0]).as_deref(), Some("3 snapshots"));
+        assert_eq!(note(&menu.entries()[0]).as_deref(), Some("3 snapshots"));
         assert!(hints(&menu).contains("S snapshots"));
         menu.on_key(crate::key::Key::Char('s'));
         let mut layout = SnapshotLayout::new();

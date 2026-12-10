@@ -178,7 +178,7 @@ impl Scene {
             if let Some(subtitle) = &entry.subtitle {
                 w += m.gap + self.fonts.measure(self.faces.small, subtitle);
             }
-            if let Some(count) = present::snapshot_count(entry) {
+            if let Some(count) = present::note(entry) {
                 w += m.gap + self.fonts.measure(self.faces.small, &count);
             }
             if entry.is_bad() {

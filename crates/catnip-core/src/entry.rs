@@ -248,6 +248,10 @@ pub struct Entry {
     /// Snapshots of this entry's system, newest first: the snapshot list
     /// (`s` or Tab) shows them (DESIGN.md, Snapshot support).
     pub snapshots: Vec<crate::snapshot::Snapshot>,
+    /// Set when a command line saved from the editor (`CatnipOverrides`)
+    /// replaced the entry's own: the line it replaced. The menu shows an
+    /// `edited` note, and the editor can bring the original back.
+    pub original_cmdline: Option<String>,
 }
 
 impl Entry {
@@ -265,7 +269,31 @@ impl Entry {
             icon: None,
             os_ids: Vec::new(),
             snapshots: Vec::new(),
+            original_cmdline: None,
         }
+    }
+
+    /// The command line this entry boots with, for the kinds that take one.
+    #[must_use]
+    pub fn cmdline(&self) -> Option<&str> {
+        match &self.kind {
+            EntryKind::Linux { cmdline, .. } => Some(cmdline),
+            EntryKind::Uki { cmdline, embedded_cmdline, .. } => {
+                Some(cmdline.as_deref().or(embedded_cmdline.as_deref()).unwrap_or_default())
+            }
+            _ => None,
+        }
+    }
+
+    /// Replaces the command line of a Linux entry or a UKI; other kinds
+    /// have none, and are left alone. Returns whether it was set.
+    pub fn set_cmdline(&mut self, line: &str) -> bool {
+        match &mut self.kind {
+            EntryKind::Linux { cmdline, .. } => *cmdline = line.into(),
+            EntryKind::Uki { cmdline, .. } => *cmdline = Some(line.into()),
+            _ => return false,
+        }
+        true
     }
 
     /// The first OS id, if any: `{selected.os}` in theme templates.

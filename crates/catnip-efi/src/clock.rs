@@ -25,6 +25,16 @@ pub fn now_us() -> u64 {
     counter().wrapping_sub(START.load(Ordering::Relaxed)) / ticks_per_us
 }
 
+/// Microseconds since the CPU's counter started, at reset: what the Boot
+/// Loader Interface's `LoaderTime*USec` report, so that `systemd-analyze`
+/// can show the firmware's share too. 0 before `init`.
+pub fn since_reset_us() -> u64 {
+    match TICKS_PER_US.load(Ordering::Relaxed) {
+        0 => 0,
+        ticks_per_us => counter() / ticks_per_us,
+    }
+}
+
 pub fn ticks_per_us() -> u64 {
     TICKS_PER_US.load(Ordering::Relaxed)
 }

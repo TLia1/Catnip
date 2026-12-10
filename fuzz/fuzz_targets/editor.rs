@@ -65,6 +65,7 @@ fuzz_target!(|data: &[u8]| {
     let presets = ["nomodeset", "systemd.unit=rescue.target", "systemd.unit=emergency.target"].map(String::from);
     let partitions = vec![Guid::parse("ca7c0de0-0000-4000-8000-00000000f00d").unwrap()];
     let mut e = Editor::open(0, &entry, &presets, Some(partitions.clone())).unwrap();
+    e.allow_saving(Some("quiet".into()));
     e.set_width(usize::from(keys.get(1).copied().unwrap_or(76)).max(1));
     for &byte in keys {
         let outcome = e.handle(key(byte));
@@ -76,7 +77,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(e.chip() < e.presets().len().max(1));
         match outcome {
             Outcome::Stay { .. } => {}
-            Outcome::Boot => {
+            Outcome::Boot | Outcome::Save => {
                 let booted = e.apply(&entry);
                 assert_eq!(booted.id, entry.id);
                 if !e.is_modified() {

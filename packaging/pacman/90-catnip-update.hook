@@ -1,0 +1,15 @@
+# When the catnip package is installed or upgraded: put the new bootloader
+# on the ESP, if Catnip is installed there (`catnipctl install` does that
+# the first time; a package never touches the ESP on its own).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = catnip
+Target = catnip-git
+
+[Action]
+Description = Updating Catnip on the ESP...
+When = PostTransaction
+Exec = /usr/bin/catnipctl update
+Depends = catnip

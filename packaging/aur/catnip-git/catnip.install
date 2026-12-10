@@ -1,0 +1,19 @@
+post_install() {
+  cat <<'MSG'
+==> Catnip is installed, but not on the ESP yet. To try it, run:
+      sudo catnipctl install --bootnext
+    which copies it to the ESP, adds a boot entry after your current boot
+    loader, and boots Catnip once on the next boot. When you are happy:
+      sudo catnipctl install --set-first
+==> For booting read-only snapshots, add `catnip-overlay` (busybox) or
+    `sd-catnip-overlay` (systemd) to HOOKS in /etc/mkinitcpio.conf, after
+    `filesystems`, and run `mkinitcpio -P`.
+MSG
+}
+
+pre_remove() {
+  cat <<'MSG'
+==> Catnip stays on the ESP and in the boot order. Before removing it, make
+    sure another boot loader comes first (`efibootmgr` shows the order).
+MSG
+}
