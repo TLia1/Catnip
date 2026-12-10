@@ -1,0 +1,20 @@
+#!/bin/bash
+
+build() {
+    add_module overlay
+    add_binary /usr/lib/systemd/systemd-volatile-root
+    add_file /usr/lib/catnip/catnip-overlay.service /usr/lib/systemd/system/catnip-overlay.service
+    add_symlink /usr/lib/systemd/system/initrd-root-fs.target.wants/catnip-overlay.service \
+        ../catnip-overlay.service
+}
+
+help() {
+    cat <<HELPEOF
+The 'catnip-overlay' hook for images built with the 'systemd' hook: with
+catnip.overlay=1 on the kernel command line, systemd-volatile-root puts the
+read-only snapshot under an overlay whose upper layer is in memory, so every
+change to / is gone at reboot.
+HELPEOF
+}
+
+# vim: set ft=sh ts=4 sw=4 et:

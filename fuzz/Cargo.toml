@@ -108,3 +108,10 @@ path = "fuzz_targets/theme.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "snapshots"
+path = "fuzz_targets/snapshots.rs"
+test = false
+doc = false
+bench = false

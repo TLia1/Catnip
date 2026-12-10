@@ -1,6 +1,6 @@
 //! The graphical UI on the host: every screen of both bundled themes at
 //! several sizes, what each kind of update sends to the display, icons,
-//! arrow keys in a grid, and themes with broken files.
+//! arrow keys in a grid, the snapshot list, and themes with broken files.
 //!
 //! With `CATNIP_SCREENSHOTS=<dir>` set, the frames are also written there
 //! as PNG files, to look at.
@@ -14,6 +14,7 @@ use catnip_core::diag::Problem;
 use catnip_core::entry::{EfiPath, Entry, EntryKind, Origin, Tries, VolumeRef};
 use catnip_core::key::Key;
 use catnip_core::menu::{ErrorReport, Menu, Options, Redraw, Update};
+use catnip_core::snapshot::{self, Snapshot};
 
 use super::*;
 use crate::compositor::Recorder;
@@ -31,10 +32,44 @@ fn linux(id: &str, title: &str, cmdline: &str) -> Entry {
     Entry::new(id, title, kind, Origin::Config)
 }
 
+/// Snapper's numbering, newest first: a pre/post pair, then singles, the
+/// oldest without a kernel.
+fn snapshots() -> Vec<Snapshot> {
+    let snap = |number: u64, kind, date: &str, title: &str| Snapshot {
+        group: "root".into(),
+        number,
+        title: title.into(),
+        date: date.into(),
+        kind,
+        pre: None,
+        kernel_version: Some("6.12.4-arch1-1".into()),
+        kernel: Some(EfiPath::from_bls("/EFI/catnip/store/9f2c-vmlinuz-linux")),
+        initrds: vec![EfiPath::from_bls("/EFI/catnip/store/1ab3-initramfs-linux.img")],
+        options: alloc::format!(
+            "root=/dev/nvme0n1p2 rw rootflags=subvol=/@snapshots/{number}/snapshot catnip.overlay=1"
+        ),
+        readonly: true,
+        unavailable: None,
+    };
+    let mut post = snap(143, snapshot::Kind::Post, "2026-12-08T21:16:40+01:00", "pacman -Syu");
+    post.pre = Some(142);
+    let mut out = vec![post, snap(142, snapshot::Kind::Pre, "2026-12-08T21:14:02+01:00", "pacman -Syu")];
+    for n in (100..141).rev() {
+        let date = alloc::format!("2026-11-{:02}T{:02}:00:00+01:00", 1 + (n - 100) / 2, n % 2 * 12);
+        out.push(snap(n, snapshot::Kind::Single, &date, "timeline"));
+    }
+    let mut old = snap(99, snapshot::Kind::Single, "2026-10-30T09:00:00+01:00", "timeline");
+    old.kernel = None;
+    old.unavailable = Some("no initramfs was captured for 6.11.9-arch1-1".into());
+    out.push(old);
+    out
+}
+
 fn entries() -> Vec<Entry> {
     let mut arch = linux("arch", "Arch Linux", "root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00d rw quiet");
     arch.subtitle = Some("6.12.10-arch1-1".into());
     arch.os_ids = vec!["arch".into()];
+    arch.snapshots = snapshots();
     let mut fallback = linux("arch-fallback", "Arch Linux (fallback initramfs)", "root=/dev/nvme0n1p2 rw");
     fallback.parent = Some(catnip_core::entry::EntryId::new("arch"));
     fallback.os_ids = vec!["arch".into()];
@@ -101,7 +136,7 @@ fn menu(problems: bool) -> Menu {
     menu_with(entries(), problems)
 }
 
-const ALL: Redraw = Redraw { all: true, selection: None, countdown: false, editor: false };
+const ALL: Redraw = Redraw { all: true, selection: None, countdown: false, editor: false, snapshots: false };
 
 fn themes() -> [Theme; 2] {
     [Theme::builtin("default-list").unwrap(), Theme::builtin("default-grid").unwrap()]
@@ -210,6 +245,23 @@ fn every_screen_of_both_themes_at_every_size() {
                 let update = menu.on_key(key);
                 step(&mut gui, &mut menu, &mut screen, update);
             }
+            assert_eq!(menu.view(), &View::Menu);
+
+            // The snapshot list: whole screen, then only the rows a move
+            // changes, or the list if it scrolled.
+            let update = menu.on_key(Key::Char('s'));
+            assert_eq!(menu.view(), &View::Snapshots);
+            assert_eq!(step(&mut gui, &mut menu, &mut screen, update), full);
+            save(&alloc::format!("{id}-snapshots-{w}x{h}"), gui.frame());
+            for (key, most) in [(Key::Right, full / 8), (Key::Down, full / 8), (Key::End, full), (Key::PageUp, full)] {
+                let update = menu.on_key(key);
+                assert!(update.redraw.snapshots, "{key:?}");
+                let area = step(&mut gui, &mut menu, &mut screen, update);
+                assert!(area > 0 && area < most, "{id} {w}x{h}: {key:?} redraws {area} of {full}");
+            }
+            save(&alloc::format!("{id}-snapshots-{w}x{h}-scrolled"), gui.frame());
+            let update = menu.on_key(Key::Escape);
+            assert_eq!(step(&mut gui, &mut menu, &mut screen, update), full);
             assert_eq!(menu.view(), &View::Menu);
 
             // The log and the problems.
@@ -598,3 +650,50 @@ fn details_fields() {
 
 use alloc::string::ToString;
 use catnip_core::present;
+
+#[test]
+fn a_theme_styles_the_snapshot_list() {
+    let (theme, files) = esp_theme(
+        r##"
+[theme]
+extends = "default-list"
+[[widget]]
+type = "menu"
+[[widget]]
+type = "snapshots"
+style = "panel"
+anchor = "right"
+offset = [-20, 0]
+size = [600, 300]
+background = "#102030"
+border = { width = 2, color = "#ff0000", radius = 0 }
+padding = 10
+date_format = "%d %b"
+[widget.row.selected]
+background = "#00ff00"
+text = "#000000"
+"##,
+        MemFiles::default(),
+    );
+    let mut menu = menu(false);
+    let mut gui = Gui::new(1280, 800, &theme, Scale::Factor(1.0), &files, menu.entries()).unwrap();
+    let mut screen = Recorder::new(1280, 800).unwrap();
+    first(&mut gui, &mut menu, &mut screen);
+    let (x, y) = (1280 - 20 - 600, (800 - 300) / 2);
+    let outside = [(5, 5), (x - 5, y + 150), (x + 300, y - 5), (1275, 795)];
+    let before: Vec<u32> = outside.iter().map(|&(px, py)| gui.frame().pixel(px, py)).collect();
+    let update = menu.on_key(Key::Char('s'));
+    step(&mut gui, &mut menu, &mut screen, update);
+    let frame = gui.frame();
+    // A panel: the menu screen around it is not dimmed.
+    let after: Vec<u32> = outside.iter().map(|&(px, py)| frame.pixel(px, py)).collect();
+    assert_eq!(after, before);
+    // At the right, 600x300, centred vertically; its border, its colour.
+    assert_eq!(frame.pixel(x, y + 150), Color::hex(0xff0000).premul());
+    assert_eq!(frame.pixel(x + 5, y + 5), Color::hex(0x102030).premul());
+    // The chosen row in green, in the card.
+    let green = Color::hex(0x00ff00).premul();
+    let rows: Vec<i32> = (y..y + 300).filter(|&py| (x..x + 600).any(|px| frame.pixel(px, py) == green)).collect();
+    assert!(!rows.is_empty() && rows.len() < 40, "{} rows of green", rows.len());
+    assert!((x..x + 600).all(|px| (0..y).all(|py| frame.pixel(px, py) != green)));
+}

@@ -1,7 +1,8 @@
 //! Finding everything there is to boot (DESIGN.md, Boot entries and
 //! discovery): manual entries from `catnip.toml`, BLS entries, Unified
 //! Kernel Images, Windows, other EFI loaders, and the built-in tools; then
-//! merging, hiding and ordering them, and choosing the default.
+//! merging, hiding and ordering them, attaching the snapshots from
+//! `snapshots.toml` to their entries, and choosing the default.
 //!
 //! All file access goes through [`Storage`], the file half of the design's
 //! `Platform` trait, so the bootloader, `catnipctl check` and the tests here
@@ -21,6 +22,7 @@ use crate::diag::Problem;
 use crate::entry::{EfiPath, Entry, EntryKind, Origin, VolumeRef};
 use crate::guid::Guid;
 use crate::osrel::OsRelease;
+use crate::snapshot::{self, Manifest};
 use crate::{glob, pe, version};
 
 /// Where Windows Boot Manager lives on its ESP.
@@ -140,8 +142,70 @@ pub fn discover<S: Storage>(storage: &S, cx: &Context<'_>) -> Found {
     tools.push(tool("reboot", "Reboot", EntryKind::Reboot));
     tools.push(tool("shutdown", "Shut down", EntryKind::Shutdown));
 
-    let entries = merge(manual, sorted.into_iter().map(|c| c.entry).chain(auto), tools, &discovery.hide);
+    let mut entries = merge(manual, sorted.into_iter().map(|c| c.entry).chain(auto), tools, &discovery.hide);
+    let esp = volumes.iter().find(|v| v.role == Role::Esp).map(|v| v.handle);
+    if discovery.snapshots
+        && let Some(esp) = esp
+        && let Some(manifest) = manifest(storage, esp, &mut problems)
+    {
+        let explicit: Vec<(String, String)> =
+            cx.config.entries.iter().filter_map(|m| Some((m.entry.id.to_string(), m.snapshots.clone()?))).collect();
+        for (id, group) in &explicit {
+            if !manifest.groups.iter().any(|g| g.id == *group)
+                && let Some(m) = cx.config.entries.iter().find(|m| m.entry.id.as_str() == id)
+            {
+                let message = format!("entry \"{id}\": {} has no snapshot group \"{group}\"", snapshot::PATH);
+                problems.push(Problem::warning(crate::config::FILE, Some(m.pos), message));
+            }
+        }
+        let default = choose_default(&entries, &cx.config.boot.default, None).index;
+        let store_missing = |path: &EfiPath| !storage.exists(esp, path);
+        snapshot::attach(&mut entries, &manifest, &explicit, default, store_missing, &mut problems);
+        for entry in entries.iter().filter(|e| !e.snapshots.is_empty()) {
+            info!("{}: {} snapshots", entry.id, entry.snapshots.len());
+        }
+    }
     Found { entries, problems }
+}
+
+/// `snapshots.toml`, or its backup when it is broken or missing. `None`
+/// when there is neither (no `catnipctl snapshots sync` yet), or when
+/// neither can be used, which is a problem.
+fn manifest<S: Storage>(storage: &S, esp: S::Volume, problems: &mut Vec<Problem>) -> Option<Manifest> {
+    let mut failed = false;
+    for path in [snapshot::PATH, snapshot::BACKUP] {
+        let efi_path = EfiPath::from_bls(path);
+        if !storage.exists(esp, &efi_path) {
+            continue;
+        }
+        let text = match storage.read(esp, &efi_path, snapshot::MAX_SIZE) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                problems.push(Problem::error(path, None, format!("cannot be read: {e}")));
+                failed = true;
+                continue;
+            }
+        };
+        match snapshot::parse(&text, path) {
+            Ok(parsed) => {
+                problems.extend(parsed.problems);
+                if path == snapshot::BACKUP {
+                    let why = if failed { "cannot be used" } else { "is missing" };
+                    problems.push(Problem::warning(
+                        path,
+                        None,
+                        format!("in use, since {} {why}; run `catnipctl snapshots sync`", snapshot::PATH),
+                    ));
+                }
+                return Some(parsed.manifest);
+            }
+            Err(problem) => {
+                problems.push(problem);
+                failed = true;
+            }
+        }
+    }
+    None
 }
 
 /// A built-in action, its icon named after its id.
@@ -773,6 +837,73 @@ initrd = "/nope.img"
                 "catnip.toml:13:1: entry \"gone\": \\nope is not on the ESP",
                 "catnip.toml:13:1: entry \"gone\": \\nope.img is not on the ESP",
             ]
+        );
+    }
+
+    #[test]
+    fn snapshots_attach_from_the_manifest_or_its_backup() {
+        let manifest = br#"version = 1
+[[group]]
+id = "root"
+[[snapshot]]
+group = "root"
+number = 7
+title = "before the update"
+date = "2026-12-08T21:14:00Z"
+kernel = "/EFI/catnip/store/k-vmlinuz"
+initrd = "/EFI/catnip/store/i-initramfs.img"
+options = "root=x rootflags=subvol=/@snapshots/7/snapshot"
+[[snapshot]]
+group = "root"
+number = 6
+kernel = "/EFI/catnip/store/gone-vmlinuz"
+"#;
+        let config = "[[entry]]\nid = \"arch\"\nkernel = \"/vmlinuz-linux\"\n";
+        let base: Vec<(&str, &[u8])> = vec![
+            ("/vmlinuz-linux", b"k"),
+            ("/EFI/catnip/store/k-vmlinuz", b"k"),
+            ("/EFI/catnip/store/i-initramfs.img", b"i"),
+        ];
+        let with = |extra: &[(&'static str, &'static [u8])]| {
+            let mut files = base.clone();
+            files.extend_from_slice(extra);
+            MemStorage::default().volume(Role::Esp, Some(ESP_UUID), &files)
+        };
+
+        let found = run(&with(&[("/EFI/catnip/snapshots.toml", manifest)]), config);
+        assert!(found.problems.is_empty(), "{:?}", found.problems);
+        let arch = &found.entries[0];
+        let numbers: Vec<u64> = arch.snapshots.iter().map(|s| s.number).collect();
+        assert_eq!(numbers, [7, 6]);
+        assert!(arch.snapshots[0].bootable());
+        assert!(arch.snapshots[1].unavailable.as_deref().is_some_and(|w| w.contains("gone-vmlinuz is missing")));
+
+        // Broken: the backup steps in, with a warning.
+        let found = run(
+            &with(&[("/EFI/catnip/snapshots.toml", b"version = "), ("/EFI/catnip/snapshots.toml.bak", manifest)]),
+            config,
+        );
+        let problems: Vec<String> = found.problems.iter().map(ToString::to_string).collect();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("/EFI/catnip/snapshots.toml:1:"), "{problems:?}");
+        assert!(problems[1].contains("snapshots.toml.bak: in use, since /EFI/catnip/snapshots.toml cannot be used"));
+        assert_eq!(found.entries[0].snapshots.len(), 2);
+
+        // `discovery.snapshots = false`, or no manifest at all: nothing, quietly.
+        let found = run(
+            &with(&[("/EFI/catnip/snapshots.toml", manifest)]),
+            &format!("[discovery]\nsnapshots = false\n{config}"),
+        );
+        assert!(found.entries[0].snapshots.is_empty());
+        let found = run(&with(&[]), &format!("{config}snapshots = \"root\"\n"));
+        assert!(found.problems.is_empty() && found.entries[0].snapshots.is_empty());
+
+        // A group named in catnip.toml that the manifest lacks.
+        let found = run(&with(&[("/EFI/catnip/snapshots.toml", manifest)]), &format!("{config}snapshots = \"home\"\n"));
+        let problems: Vec<String> = found.problems.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            problems,
+            ["catnip.toml:1:1: entry \"arch\": /EFI/catnip/snapshots.toml has no snapshot group \"home\""]
         );
     }
 

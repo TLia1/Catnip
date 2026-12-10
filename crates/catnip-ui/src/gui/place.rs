@@ -132,7 +132,6 @@ impl Scene {
                 }
             }
             Shape::Rect => (fixed_w.unwrap_or(0), fixed_h.unwrap_or(0)),
-            Shape::Nothing => (0, 0),
         };
         // A menu keeps one whole row, whatever `max_height` says.
         let max_h = if matches!(kind, Shape::Menu(_)) { screen.h } else { max_h };
@@ -178,6 +177,9 @@ impl Scene {
             w += self.fonts.measure(m.selected.face, &entry.title).max(self.fonts.measure(m.normal.face, &entry.title));
             if let Some(subtitle) = &entry.subtitle {
                 w += m.gap + self.fonts.measure(self.faces.small, subtitle);
+            }
+            if let Some(count) = present::snapshot_count(entry) {
+                w += m.gap + self.fonts.measure(self.faces.small, &count);
             }
             if entry.is_bad() {
                 w += m.gap + self.fonts.measure(m.badge.face, super::paint::NO_TRIES);
@@ -381,7 +383,6 @@ enum Shape {
     /// The image's own size.
     Image(i32, i32),
     Rect,
-    Nothing,
 }
 
 impl Kind {
@@ -393,7 +394,6 @@ impl Kind {
             Kind::Message { .. } => Shape::Message,
             Kind::Image { image, .. } => Shape::Image(image.width() as i32, image.height() as i32),
             Kind::Rect { .. } => Shape::Rect,
-            Kind::Nothing => Shape::Nothing,
         }
     }
 }

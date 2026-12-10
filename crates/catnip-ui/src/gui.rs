@@ -21,7 +21,9 @@
 //! ```
 //!
 //! The editor, the log, the problem list and the error dialog are drawn
-//! over the theme's background in its palette ([`panels`]).
+//! over the theme's background in its palette ([`panels`]); the snapshot
+//! list is a card over the menu screen, styled by the theme's `snapshots`
+//! widget.
 
 mod look;
 mod paint;
@@ -35,7 +37,7 @@ use catnip_core::config;
 use catnip_core::diag::Problem;
 use catnip_core::entry::Entry;
 use catnip_core::menu::{Menu, Redraw, View};
-use catnip_core::present::{EditorLayout, Row};
+use catnip_core::present::{EditorLayout, Row, SnapshotLayout};
 use log::info;
 
 use crate::canvas::Canvas;
@@ -92,6 +94,7 @@ enum Screen {
     Log,
     Problems,
     Error,
+    Snapshots,
 }
 
 fn screen_of(view: &View) -> Screen {
@@ -101,6 +104,7 @@ fn screen_of(view: &View) -> Screen {
         View::Log => Screen::Log,
         View::Problems => Screen::Problems,
         View::Error(_) => Screen::Error,
+        View::Snapshots => Screen::Snapshots,
     }
 }
 
@@ -112,7 +116,8 @@ pub struct Gui {
     base: Option<Screen>,
     grid: panels::Grid,
     editor: EditorLayout,
-    /// The editor rows on screen, to redraw only changed ones.
+    snapshots: SnapshotLayout,
+    /// The editor or snapshot rows on screen, to redraw only changed ones.
     drawn: Vec<Option<Row>>,
     /// Where the log viewer's lines come from.
     log: fn() -> Vec<(log::Level, String)>,
@@ -153,6 +158,7 @@ impl Gui {
             base: None,
             grid: panels::Grid::default(),
             editor: EditorLayout::new(),
+            snapshots: SnapshotLayout::new(),
             drawn: Vec::new(),
             log: Vec::new,
             problems,
@@ -211,7 +217,6 @@ impl Gui {
                     Kind::Message { .. } => "message",
                     Kind::Image { .. } => "image",
                     Kind::Rect { .. } => "rect",
-                    Kind::Nothing => "nothing",
                 };
                 (name, w.rect)
             })
@@ -227,6 +232,7 @@ impl Gui {
         } else {
             match screen {
                 Screen::Editor if redraw.editor => self.draw_editor(menu, false),
+                Screen::Snapshots if redraw.snapshots => self.draw_snapshot_rows(menu, false),
                 Screen::Menu => self.update_menu(menu, redraw),
                 _ => {}
             }
@@ -248,13 +254,7 @@ impl Gui {
         let full = self.comp.bounds();
         match screen {
             Screen::Menu => {
-                if !self.scene.placed {
-                    self.scene.place(menu);
-                    menu.set_neighbours(self.scene.neighbours(menu.entries().len()));
-                    // Again, now the hints know how the arrows move.
-                    self.scene.place(menu);
-                }
-                self.scene.scroll(menu);
+                self.place(menu);
                 self.base = Some(Screen::Menu);
                 self.scene.paint_base(self.comp.base(), menu);
                 let canvas = self.comp.begin(full);
@@ -274,7 +274,26 @@ impl Gui {
             }
             Screen::Log | Screen::Problems => self.draw_list(menu, screen),
             Screen::Error => self.draw_error(menu),
+            Screen::Snapshots => {
+                self.snapshots.reset();
+                self.drawn.clear();
+                self.snapshot_base(menu);
+                self.comp.begin(full);
+                self.draw_snapshot_rows(menu, true);
+            }
         }
+    }
+
+    /// Places the menu screen's widgets if the menu changed, and scrolls
+    /// the menus to the selection.
+    fn place(&mut self, menu: &mut Menu) {
+        if !self.scene.placed {
+            self.scene.place(menu);
+            menu.set_neighbours(self.scene.neighbours(menu.entries().len()));
+            // Again, now the hints know how the arrows move.
+            self.scene.place(menu);
+        }
+        self.scene.scroll(menu);
     }
 
     /// Redraws the parts of the menu screen that changed.

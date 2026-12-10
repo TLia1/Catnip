@@ -527,7 +527,7 @@ impl Reader<'_> {
             "clock" => &["format", "font", "color", "align"],
             "hints" => &["keys", "separator", "font", "color", "align"],
             "details" => &["fields", "font", "color", "align"],
-            "snapshots" => &["style", "date_format", "row", "font", "color"],
+            "snapshots" => &["style", "date_format", "row", "font", "color", "background", "border", "padding"],
             _ => &["font", "error", "warning", "background", "radius", "padding"],
         };
         let known: Vec<&str> = COMMON_KEYS.iter().chain(own).copied().collect();
@@ -587,7 +587,7 @@ impl Reader<'_> {
             }
             "hints" => WidgetKind::Hints(self.hints(theme, t)),
             "details" => WidgetKind::Details(self.details(theme, t)),
-            "snapshots" => WidgetKind::Snapshots,
+            "snapshots" => WidgetKind::Snapshots(self.snapshots(theme, t)),
             _ => WidgetKind::Message(self.message(theme, t)),
         };
         let mut widget = Widget::new(kind);
@@ -629,7 +629,8 @@ impl Reader<'_> {
             style: self.text(theme, t, "small", "muted"),
             keys: [HintKey::Select, HintKey::Action(Action::Boot), HintKey::Action(Action::Edit)]
                 .into_iter()
-                .chain([HintKey::Action(Action::Log), HintKey::Action(Action::Problems)])
+                .chain([HintKey::Action(Action::Snapshots), HintKey::Action(Action::Log)])
+                .chain([HintKey::Action(Action::Problems)])
                 .collect(),
             separator: "   ".into(),
         };
@@ -688,6 +689,54 @@ impl Reader<'_> {
                     }
                 })
                 .collect();
+        }
+        spec
+    }
+
+    fn snapshots(&mut self, theme: &Theme, t: &Table) -> SnapshotsSpec {
+        const P: &str = "widget";
+        let mut spec = SnapshotsSpec::default();
+        let styles = [("overlay", SnapshotStyle::Overlay), ("panel", SnapshotStyle::Panel)];
+        if let Some(style) = self.choice(t, P, "style", &styles) {
+            spec.style = style;
+        }
+        if let Some((format, pos)) = self.string(t, P, "date_format") {
+            if format.is_empty() || format.len() > 64 {
+                self.error(pos, format!("{}: expected 1 to 64 bytes", self.name(P, "date_format")));
+            } else {
+                spec.date_format = format.into();
+            }
+        }
+        if let Some(font) = self.font(theme, t, P, "font") {
+            spec.font = font;
+        }
+        if let Some(color) = self.color_key(theme, t, P, "color") {
+            spec.color = color;
+        }
+        if let Some(background) = self.paint(theme, t, P, "background") {
+            spec.background = background;
+        }
+        let mut border = Border::default();
+        self.border(theme, t, P, "border", &mut border);
+        spec.border = border.or(&spec.border);
+        if let Some(padding) = self.int(t, P, "padding", 0, 200) {
+            spec.padding = padding;
+        }
+        if let Some(row) = self.table(t, P, "row") {
+            let path = join(P, "row");
+            self.check_keys(row, &path, &["selected", "disabled"]);
+            for (key, out) in [("selected", &mut spec.selected), ("disabled", &mut spec.disabled)] {
+                if let Some(state) = self.table(row, &path, key) {
+                    let path = join(&path, key);
+                    self.check_keys(state, &path, &["background", "text"]);
+                    if let Some(c) = self.color_key(theme, state, &path, "background") {
+                        out.background = Some(c);
+                    }
+                    if let Some(c) = self.color_key(theme, state, &path, "text") {
+                        out.text = Some(c);
+                    }
+                }
+            }
         }
         spec
     }

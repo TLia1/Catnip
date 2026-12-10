@@ -3,9 +3,9 @@
 //!
 //! Text comes in runs tagged with a [`Tone`] (what it is, not which colour
 //! it is): the text UI maps tones to the console's 16 colours, the
-//! graphical UI to the theme's palette. The editor, the log and the problem
-//! list are laid out on a grid of character cells, which the graphical UI
-//! draws in the theme's mono font.
+//! graphical UI to the theme's palette. The editor, the snapshot list, the
+//! log and the problem list are laid out on a grid of character cells,
+//! which the graphical UI draws in the theme's mono font.
 
 use alloc::format;
 use alloc::string::String;
@@ -18,8 +18,9 @@ use crate::diag::{Problem, Severity};
 use crate::editor::{Editor, Field};
 use crate::entry::{Entry, EntryKind};
 use crate::key::Action;
-use crate::menu::{self, Menu};
-use crate::text::wrap;
+use crate::menu::{self, Menu, SnapshotList};
+use crate::snapshot::{self, Kind, Snapshot};
+use crate::text::{fit, wrap};
 
 /// What a run of text is, which decides its colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +109,9 @@ pub fn hints(menu: &Menu) -> String {
     if menu.can_edit() {
         actions.push(Action::Edit);
     }
+    if menu.has_snapshots() {
+        actions.push(Action::Snapshots);
+    }
     actions.push(Action::Log);
     if !menu.problems().is_empty() {
         actions.push(Action::Problems);
@@ -130,6 +134,16 @@ pub fn editor_hints(editor: &Editor) -> String {
         Field::Kernel | Field::Initrds => {
             format!("Enter boot  Esc cancel  Tab next{paths}  Ctrl+Z undo  Ctrl+R revert")
         }
+    }
+}
+
+/// The note after an entry with snapshots: `3 snapshots`.
+#[must_use]
+pub fn snapshot_count(entry: &Entry) -> Option<String> {
+    match entry.snapshots.len() {
+        0 => None,
+        1 => Some("1 snapshot".into()),
+        n => Some(format!("{n} snapshots")),
     }
 }
 
@@ -469,6 +483,70 @@ mod tests {
         assert!(text(&rows[19]).starts_with("Enter boot"));
     }
 
+    fn snapshot_menu(count: u64) -> Menu {
+        let mut text = String::from("[[group]]\nid = \"root\"\n");
+        text.push_str("[[snapshot]]\ngroup = \"root\"\nnumber = 142\nkind = \"pre\"\ntitle = \"pacman -Syu\"\ndate = \"2026-12-08T21:14:00Z\"\nkernel_version = \"6.12.4-arch1-1\"\nkernel = \"/k\"\nreadonly = true\n");
+        text.push_str("[[snapshot]]\ngroup = \"root\"\nnumber = 143\nkind = \"post\"\npre = 142\ndate = \"2026-12-08T21:16:00Z\"\nkernel_version = \"6.12.5-arch1-1\"\nkernel = \"/k\"\n");
+        for n in 0..count {
+            text.push_str(&format!(
+                "[[snapshot]]\ngroup = \"root\"\nnumber = {n}\ntitle = \"timeline\"\ndate = \"2026-11-01T00:{:02}:00Z\"\nunavailable = \"no initramfs\"\n",
+                n % 60
+            ));
+        }
+        let manifest = crate::snapshot::parse(&text, "m").unwrap().manifest;
+        let mut entries = alloc::vec![linux()];
+        crate::snapshot::attach(&mut entries, &manifest, &[], Some(0), |_| false, &mut Vec::new());
+        Menu::new(entries, Options { default: Some(0), ..Options::default() })
+    }
+
+    #[test]
+    fn snapshot_grid() {
+        let mut menu = snapshot_menu(1);
+        assert_eq!(snapshot_count(&menu.entries()[0]).as_deref(), Some("3 snapshots"));
+        assert!(hints(&menu).contains("S snapshots"));
+        menu.on_key(crate::key::Key::Char('s'));
+        let mut layout = SnapshotLayout::new();
+        let rows = layout.rows(&mut menu, 76, 12, crate::snapshot::DATE_FORMAT);
+        let lines: Vec<String> = rows.iter().map(text).collect();
+        assert!(lines.iter().all(|l| l.chars().count() == 76));
+        assert_eq!(lines[1].trim_end(), "Snapshots of Arch Linux (3)");
+        assert_eq!(lines[3].trim_end(), "Date              No.  Description                Kernel          Kind");
+        assert_eq!(lines[4].trim_end(), "2026-12-08 21:14  142  pacman -Syu                6.12.4-arch1-1  [pre] post");
+        assert!(rows[4].iter().all(|seg| seg.highlight), "the selected row");
+        assert_eq!(lines[5].trim_end(), "2026-11-01 00:00  0    timeline                                   single");
+        assert_eq!(rows[5][0].tone, Tone::Muted, "it cannot boot");
+        assert_eq!(lines[10].trim_end(), "Read-only: changes vanish at reboot; keep it with `catnipctl rollback 142`");
+        assert_eq!(lines[11].trim_end(), "Up/Down choose   Left/Right pre or post   Enter boot   E edit   Esc back");
+        // The post: its kernel, and what booting it does.
+        menu.on_key(crate::key::Key::Right);
+        let lines: Vec<String> = layout.rows(&mut menu, 76, 12, "%e %b").iter().map(text).collect();
+        assert_eq!(lines[4].trim_end(), "8 Dec  142  pacman -Syu                           6.12.5-arch1-1  pre [post]");
+        assert_eq!(lines[10].trim_end(), "Snapshot 143 boots read-write: changes are written to it");
+        // One that cannot boot says why, and offers no boot.
+        menu.on_key(crate::key::Key::Down);
+        let lines: Vec<String> = layout.rows(&mut menu, 76, 12, "%e %b").iter().map(text).collect();
+        assert_eq!(lines[10].trim_end(), "Snapshot 0 cannot boot: no initramfs");
+        assert!(!lines[11].contains("boot"), "{}", lines[11]);
+    }
+
+    #[test]
+    fn snapshot_grid_scrolls_and_narrows() {
+        let mut menu = snapshot_menu(30);
+        menu.on_key(crate::key::Key::Char('s'));
+        menu.on_key(crate::key::Key::End);
+        let mut layout = SnapshotLayout::new();
+        let rows = layout.rows(&mut menu, 40, 12, crate::snapshot::DATE_FORMAT);
+        let lines: Vec<String> = rows.iter().map(text).collect();
+        // Five rows in view, the last selected; the kernel column is gone.
+        assert_eq!(lines[2].trim_end(), "  ^ 26 more");
+        assert_eq!(lines[3].trim_end(), "Date              No.  De...  Kind");
+        assert!(rows[8].iter().all(|seg| seg.highlight));
+        assert_eq!(SnapshotLayout::height_for(2), 9);
+        // Page Up moves by the five rows in view.
+        menu.on_key(crate::key::Key::PageUp);
+        assert_eq!(menu.snapshot_list().unwrap().row, 30 - 5);
+    }
+
     #[test]
     fn menu_texts() {
         let menu =
@@ -478,4 +556,193 @@ mod tests {
         assert_eq!(describe(&menu.entries()[0]), "\\vmlinuz-linux root=/dev/sda2 nomodset quiet");
         assert_eq!(banner(&menu), None);
     }
+}
+
+/// The snapshot list on a grid of character cells, and which rows are
+/// scrolled into view.
+///
+/// ```text
+///   Snapshots of Arch Linux (3)                                <- row 1
+///
+///   Date              No.  Description       Kernel          Kind
+///   2026-12-08 21:14  142  pacman -Syu       6.12.4-arch1-1  [pre] post   <- selected
+///   2026-12-07 10:00  140  timeline          6.12.3-arch1-1  single       <- muted: cannot boot
+///
+///   Read-only: changes vanish at reboot; keep it with `catnipctl rollback 142`
+///   Up/Down choose   Left/Right pre or post   Enter boot   E edit   Esc back
+/// ```
+#[derive(Debug, Default)]
+pub struct SnapshotLayout {
+    /// The first row in view.
+    top: usize,
+}
+
+/// The rows above the list: a gap, the title, a gap, the column names.
+const SNAPSHOT_HEAD: usize = 4;
+/// The rows below it: a gap, the notice, the hints.
+const SNAPSHOT_FOOT: usize = 3;
+
+impl SnapshotLayout {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forgets the scroll position, for a list opened anew.
+    pub fn reset(&mut self) {
+        self.top = 0;
+    }
+
+    /// Rows a list of `rows` snapshot rows needs, all of them in view.
+    #[must_use]
+    pub fn height_for(rows: usize) -> usize {
+        SNAPSHOT_HEAD + rows.max(1) + SNAPSHOT_FOOT
+    }
+
+    /// The open snapshot list on a grid `width` cells wide and `height`
+    /// rows tall, dates in `date_format` ([`snapshot::format_date`]),
+    /// after telling the menu how many rows a page holds. Empty when no
+    /// list is open.
+    pub fn rows(&mut self, menu: &mut Menu, width: usize, height: usize, date_format: &str) -> Vec<Row> {
+        let height = height.max(SNAPSHOT_HEAD + SNAPSHOT_FOOT + 1);
+        let page = height - SNAPSHOT_HEAD - SNAPSHOT_FOOT;
+        menu.set_snapshots_page(page);
+        let edit = menu.can_edit();
+        let Some(list) = menu.snapshot_list() else { return Vec::new() };
+        let mut rows: Vec<Row> = (0..height).map(|_| row(width, "", Tone::Normal)).collect();
+        let count = list.parent.snapshots.len();
+        rows[1] = row(width, &format!("Snapshots of {} ({count})", list.parent.title), Tone::Strong);
+
+        let cells: Vec<Cells> = (0..list.rows.len()).map(|r| cells(&list, r, date_format)).collect();
+        let widest =
+            |f: fn(&Cells) -> &str, min: usize| cells.iter().map(|c| f(c).chars().count()).max().unwrap_or(0).max(min);
+        let date_w = widest(|c| &c.date, 4).min(20);
+        let number_w = widest(|c| &c.number, 3).min(14);
+        let mut kernel_w = widest(|c| &c.kernel, 6).min(24);
+        let kind_w = 10;
+        let fixed = |kernel_w: usize| date_w + number_w + kernel_w + kind_w + 8;
+        if width < fixed(kernel_w) + 12 {
+            kernel_w = 0;
+        }
+        let title_w = width.saturating_sub(fixed(kernel_w) - if kernel_w == 0 { 2 } else { 0 }).max(1);
+        let columns = [date_w, number_w, title_w, kernel_w, kind_w];
+        let head = Cells {
+            date: "Date".into(),
+            number: "No.".into(),
+            title: "Description".into(),
+            kernel: "Kernel".into(),
+            kind: "Kind".into(),
+        };
+        rows[3] = cell_row(width, &head, columns, Tone::Muted, false);
+
+        self.top = menu::scroll_top(self.top, list.row, page, list.rows.len());
+        for (y, r) in (self.top..list.rows.len()).take(page).enumerate() {
+            let target = list.parent.snapshots[list.rows[r].target(list.second && r == list.row)].bootable();
+            let tone = if target { Tone::Normal } else { Tone::Muted };
+            rows[SNAPSHOT_HEAD + y] = cell_row(width, &cells[r], columns, tone, r == list.row);
+        }
+        if self.top > 0 {
+            rows[2] = row(width, &format!("  ^ {} more", self.top), Tone::Muted);
+        }
+        if self.top + page < list.rows.len() {
+            rows[height - SNAPSHOT_FOOT] =
+                row(width, &format!("  v {} more", list.rows.len() - self.top - page), Tone::Muted);
+        }
+        let (tone, notice) = snapshot_notice(list.snapshot());
+        rows[height - 2] = row(width, &fit(&notice, width), tone);
+        rows[height - 1] = row(width, &snapshot_hints(menu, &list, edit), Tone::Muted);
+        rows
+    }
+}
+
+/// The text of one row's columns.
+struct Cells {
+    date: String,
+    number: String,
+    title: String,
+    kernel: String,
+    kind: String,
+}
+
+fn cells(list: &SnapshotList<'_>, r: usize, date_format: &str) -> Cells {
+    let row = list.rows[r];
+    let snapshots = &list.parent.snapshots;
+    let first = &snapshots[row.first];
+    let chosen = &snapshots[row.target(list.second && r == list.row)];
+    let title = match row.second.map(|post| &snapshots[post]) {
+        Some(post) if first.title.is_empty() => post.title.clone(),
+        _ => first.title.clone(),
+    };
+    let kind = match row.second {
+        Some(_) if r == list.row && list.second => "pre [post]".into(),
+        Some(_) if r == list.row => "[pre] post".into(),
+        Some(_) => "pre  post".into(),
+        None => first.kind.name().into(),
+    };
+    Cells {
+        date: snapshot::format_date(&first.date, date_format),
+        number: format!("{}", first.number),
+        title: if title.is_empty() { "(no description)".into() } else { title },
+        kernel: chosen.kernel_version.clone().unwrap_or_default(),
+        kind,
+    }
+}
+
+fn cell_row(width: usize, cells: &Cells, columns: [usize; 5], tone: Tone, highlight: bool) -> Row {
+    let mut b = RowBuilder::new(width);
+    let texts = [&cells.date, &cells.number, &cells.title, &cells.kernel, &cells.kind];
+    let mut first = true;
+    for (text, w) in texts.into_iter().zip(columns) {
+        if w == 0 {
+            continue;
+        }
+        if !first {
+            b.push("  ", tone, highlight);
+        }
+        first = false;
+        b.push(&fit(text, w), tone, highlight);
+    }
+    b.finish()
+}
+
+/// The line under the snapshot list about the chosen snapshot: why it
+/// cannot boot, or what booting it does (DESIGN.md, Booting a read-only
+/// snapshot).
+#[must_use]
+pub fn snapshot_notice(snapshot: &Snapshot) -> (Tone, String) {
+    let n = snapshot.number;
+    match &snapshot.unavailable {
+        Some(why) => (Tone::Warning, format!("Snapshot {n} cannot boot: {why}")),
+        None if snapshot.kernel.is_none() => (Tone::Warning, format!("Snapshot {n} cannot boot: it has no kernel")),
+        None if snapshot.readonly => {
+            (Tone::Normal, format!("Read-only: changes vanish at reboot; keep it with `catnipctl rollback {n}`"))
+        }
+        None => (Tone::Normal, format!("Snapshot {n} boots read-write: changes are written to it")),
+    }
+}
+
+/// The snapshot list's hint line, from the active bindings.
+fn snapshot_hints(menu: &Menu, list: &SnapshotList<'_>, edit: bool) -> String {
+    let mut out = String::from("Up/Down choose");
+    if list.rows.iter().any(|r| r.second.is_some()) {
+        out.push_str("   Left/Right pre or post");
+    }
+    if list.snapshot().bootable()
+        && let Some(key) = key_name(menu, Action::Boot)
+    {
+        out.push_str(&format!("   {key} boot"));
+    }
+    if edit && let Some(key) = key_name(menu, Action::Edit) {
+        out.push_str(&format!("   {key} edit"));
+    }
+    out.push_str("   Esc back");
+    out
+}
+
+/// What a snapshot is called in one line, for the log: `142 (pre, 2026-12-08 21:14): pacman -Syu`.
+#[must_use]
+pub fn describe_snapshot(snapshot: &Snapshot) -> String {
+    let date = snapshot::format_date(&snapshot.date, snapshot::DATE_FORMAT);
+    let kind = if snapshot.kind == Kind::Single { String::new() } else { format!("{}, ", snapshot.kind.name()) };
+    format!("{} ({kind}{date}): {}", snapshot.number, snapshot.title)
 }

@@ -1,0 +1,11 @@
+# A fallback for systems without the snapper plugin, and for Timeshift:
+# enable it, or copy it with PathChanged= set to the snapshot folder.
+[Unit]
+Description=Watch the snapshot folder for Catnip's snapshot menu
+
+[Path]
+PathChanged=/.snapshots
+Unit=catnip-snapshots-sync.service
+
+[Install]
+WantedBy=paths.target

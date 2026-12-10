@@ -146,7 +146,8 @@ pub fn run(mut args: Args) -> Result<(), String> {
 fn show(preview: &mut Preview, update: Update) {
     preview.gui.draw(&mut preview.menu, update.redraw, &mut Nowhere);
     if let Some(index) = update.boot {
-        let entry = &preview.menu.entries()[index];
-        eprintln!("boot {} ({}): Catnip would boot it here", entry.id, entry.title);
+        let boot = preview.menu.boot_entry(index);
+        let edited = if boot.edited { ", edited" } else { "" };
+        eprintln!("boot {} ({}{edited}): Catnip would boot it here", boot.entry.id, boot.entry.title);
     }
 }

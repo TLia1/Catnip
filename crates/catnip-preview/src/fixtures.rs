@@ -1,9 +1,11 @@
 //! The entries and state a preview shows, from a small TOML file
-//! (`fixtures/default.toml` is the reference).
+//! (`fixtures/default.toml` is the reference). Snapshots are written as
+//! in `/EFI/catnip/snapshots.toml`: `[[group]]` and `[[snapshot]]` tables.
 
 use catnip_core::diag::Problem;
 use catnip_core::entry::{EfiPath, Entry, EntryId, EntryKind, Origin, Tries, VolumeRef};
 use catnip_core::menu::{EditorOptions, Menu, Options};
+use catnip_core::snapshot;
 use catnip_core::toml::{self, Kind, Table, Value};
 use catnip_ui::Env;
 
@@ -70,10 +72,33 @@ impl Fixtures {
                         fixtures.entries.push(entry(t)?);
                     }
                 }
+                // The manifest's: read below, as Catnip reads the manifest.
+                "version" | "generated" | "group" | "snapshot" => {}
                 other => return Err(format!("{}:{}: unknown key `{other}`", item.key_pos.line, item.key_pos.col)),
             }
         }
+        if root.get("group").is_some() {
+            fixtures.attach_snapshots(text)?;
+        }
         Ok(fixtures)
+    }
+
+    /// Reads the `[[group]]` and `[[snapshot]]` tables and attaches each
+    /// group to its entry, as discovery does with the manifest.
+    fn attach_snapshots(&mut self, text: &str) -> Result<(), String> {
+        const OWN: [&str; 6] = ["default", "timeout", "problems", "firmware_vendor", "secure_boot", "entry"];
+        let parsed = snapshot::parse(text, "fixtures").map_err(|p| p.to_string())?;
+        let mut problems: Vec<String> = parsed
+            .problems
+            .iter()
+            .filter(|p| !OWN.iter().any(|key| p.message == format!("unknown key `{key}`")))
+            .map(ToString::to_string)
+            .collect();
+        let default = self.default.as_deref().and_then(|id| self.entries.iter().position(|e| e.id.as_str() == id));
+        let mut attached = Vec::new();
+        snapshot::attach(&mut self.entries, &parsed.manifest, &[], default, |_| false, &mut attached);
+        problems.extend(attached.iter().map(ToString::to_string));
+        if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
     }
 
     /// The menu, its countdown running.

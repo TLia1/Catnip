@@ -1,0 +1,1 @@
+console=ttyS0 root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00d rw rootflags=subvol=@,compress=zstd quiet

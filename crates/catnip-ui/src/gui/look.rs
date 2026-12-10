@@ -12,7 +12,7 @@ use catnip_core::entry::{Entry, EntryKind};
 use catnip_core::key::Action;
 use catnip_core::menu::Menu;
 use catnip_core::present;
-use log::{info, warn};
+use log::warn;
 
 use crate::assets;
 use crate::canvas::Gradient;
@@ -25,7 +25,7 @@ use crate::layout::{self, Arrangement, Slot};
 use crate::template::{Template, Var};
 use crate::theme::{
     self, Align, Anchor, Background, Border, ColorSpec, DetailField, FileRef, HintKey, ItemStyle, LabelPos, Length,
-    MenuSpec, Paint, Source, Style, Theme, Visibility, WidgetKind,
+    MenuSpec, Paint, SnapshotStyle, SnapshotsSpec, Source, Style, Theme, Visibility, WidgetKind,
 };
 
 use super::place::Pick;
@@ -81,6 +81,19 @@ impl Colors {
             Paint::Linear { from, to, angle } => Fill::Linear { from: self.get(from), to: self.get(to), angle: *angle },
         }
     }
+}
+
+/// Halfway between two colours.
+fn mix(a: Color, b: Color) -> Color {
+    let m = |x: u8, y: u8| ((u16::from(x) + u16::from(y)) / 2) as u8;
+    Color::rgba(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), m(a.a, b.a))
+}
+
+/// `top` drawn over the opaque `below`: opaque.
+pub(super) fn over(top: Color, below: Color) -> Color {
+    let a = u16::from(top.a);
+    let c = |t: u8, b: u8| ((u16::from(t) * a + u16::from(b) * (255 - a) + 127) / 255) as u8;
+    Color::rgb(c(top.r, below.r), c(top.g, below.g), c(top.b, below.b))
 }
 
 /// A palette reference followed to a colour. The loader refuses loops;
@@ -161,6 +174,16 @@ pub(super) struct Backdrop {
 }
 
 impl Backdrop {
+    /// One opaque colour for what the background is, for a card that
+    /// must hide what is under it: the fill, or a gradient's middle.
+    pub(super) fn tone(&self) -> Color {
+        let color = match self.fill {
+            Fill::Solid(c) => c,
+            Fill::Linear { from, to, .. } => mix(from, to),
+        };
+        over(color, Color::BLACK)
+    }
+
     /// The background as one opaque gradient, if that is all it is: then
     /// translucent panels over it take [`crate::Canvas::fill_rounded_over`]'s
     /// fast path.
@@ -250,8 +273,51 @@ pub(super) enum Kind {
         line: Option<Line>,
         radius: i32,
     },
-    /// Read but not drawn (snapshots, before M6).
-    Nothing,
+}
+
+/// The snapshot list's card, resolved from the theme's `snapshots`
+/// widget, or the defaults when it has none.
+#[derive(Debug, Clone)]
+pub(super) struct SnapshotLook {
+    /// The menu screen is dimmed under the card.
+    pub dim: bool,
+    pub anchor: Anchor,
+    pub offset: [Length; 2],
+    /// `Auto`: as wide as fits up to a limit, as tall as the rows need.
+    pub size: [Length; 2],
+    pub max_width: Option<Length>,
+    pub max_height: Option<Length>,
+    pub date_format: String,
+    pub face: Face,
+    /// The palette with the widget's colours in the roles the grid uses:
+    /// `text`, `muted` (disabled), `accent` and `on_accent` (selected).
+    pub pal: Pal,
+    pub background: Fill,
+    pub line: Option<Line>,
+    pub radius: i32,
+    /// Physical pixels.
+    pub padding: i32,
+}
+
+impl SnapshotLook {
+    /// A stand-in until the theme is read.
+    fn plain(pal: Pal, face: Face) -> Self {
+        Self {
+            dim: true,
+            anchor: Anchor::Center,
+            offset: [Length::Px(0); 2],
+            size: [Length::Auto; 2],
+            max_width: None,
+            max_height: None,
+            date_format: String::new(),
+            face,
+            pal,
+            background: Fill::Solid(pal.surface),
+            line: None,
+            radius: 0,
+            padding: 0,
+        }
+    }
 }
 
 /// One widget, ready to place and draw.
@@ -501,6 +567,7 @@ pub(super) struct Scene {
     pub clock: Option<fn() -> Option<Time>>,
     /// Widgets placed for this menu (entries and banner).
     pub placed: bool,
+    pub snapshots: SnapshotLook,
 }
 
 /// A file a theme names, read whole.
@@ -529,10 +596,12 @@ impl Scene {
     ) -> Result<Self, super::GuiError> {
         let colors = Colors::new(theme);
         let (fonts, faces) = load_fonts(theme, scale, files, problems)?;
+        let pal = Pal::new(&colors);
+        let snapshots = SnapshotLook::plain(pal, faces.mono);
         let mut scene = Self {
             fonts,
             faces,
-            pal: Pal::new(&colors),
+            pal,
             colors,
             scale,
             screen,
@@ -543,8 +612,10 @@ impl Scene {
             env: Env::default(),
             clock: None,
             placed: false,
+            snapshots,
         };
         scene.backdrop = scene.backdrop(&theme.background, files, problems);
+        scene.snapshots = scene.snapshot_look(theme);
         let mut sources: Vec<Source> = Vec::new();
         for spec in &theme.widgets {
             let kind = match &spec.kind {
@@ -606,10 +677,8 @@ impl Scene {
                     line: scene.line(&r.border),
                     radius: scene.s(r.border.radius.unwrap_or(0)),
                 },
-                WidgetKind::Snapshots => {
-                    info!("{}: the snapshots widget is drawn from M6 on", spec.at);
-                    Kind::Nothing
-                }
+                // Drawn only while the list is open: see `Scene::snapshots`.
+                WidgetKind::Snapshots(_) => continue,
             };
             scene.widgets.push(Widget {
                 kind,
@@ -657,6 +726,40 @@ impl Scene {
     /// Logical to physical pixels.
     pub(super) fn s(&self, logical: i32) -> i32 {
         layout::px(logical, self.scale)
+    }
+
+    /// The snapshot list's look: the theme's first `snapshots` widget, or
+    /// the defaults.
+    fn snapshot_look(&self, theme: &Theme) -> SnapshotLook {
+        let fallback = SnapshotsSpec::default();
+        let (widget, spec) = match theme.snapshots() {
+            Some((w, spec)) => (Some(w), spec),
+            None => (None, &fallback),
+        };
+        let c = |spec: &Option<theme::ColorSpec>, or: Color| spec.as_ref().map_or(or, |c| self.colors.get(c));
+        let text = self.colors.get(&spec.color);
+        let mut pal = self.pal;
+        pal.text = text;
+        pal.strong = text;
+        pal.muted = c(&spec.disabled.text, self.pal.muted);
+        pal.accent = c(&spec.selected.background, self.pal.accent);
+        pal.on_accent = c(&spec.selected.text, self.pal.on_accent);
+        let size = widget.map_or([Length::Auto; 2], |w| w.size);
+        SnapshotLook {
+            dim: spec.style == SnapshotStyle::Overlay,
+            anchor: widget.map_or(Anchor::Center, |w| w.anchor),
+            offset: widget.map_or([Length::Px(0); 2], |w| w.offset),
+            size,
+            max_width: widget.and_then(|w| w.max_width),
+            max_height: widget.and_then(|w| w.max_height),
+            date_format: spec.date_format.clone(),
+            face: self.faces.role(&spec.font),
+            pal,
+            background: self.colors.fill(&spec.background),
+            line: self.line(&spec.border),
+            radius: self.s(spec.border.radius.unwrap_or(0)),
+            padding: self.s(spec.padding),
+        }
     }
 
     fn ink(&self, t: &theme::TextSpec) -> Ink {
@@ -839,7 +942,7 @@ impl Scene {
         match kind {
             Kind::Menu(_) | Kind::Countdown { .. } => true,
             Kind::Text { content, .. } => content.changes(),
-            Kind::Message { .. } | Kind::Image { .. } | Kind::Rect { .. } | Kind::Nothing => false,
+            Kind::Message { .. } | Kind::Image { .. } | Kind::Rect { .. } => false,
         }
     }
 }
@@ -959,6 +1062,7 @@ fn hints(menu: &Menu, keys: &[HintKey], separator: &str, all: bool) -> String {
                 let shown = match action {
                     Action::Edit => all || menu.can_edit(),
                     Action::Problems => all || !menu.problems().is_empty(),
+                    Action::Snapshots => all || menu.has_snapshots(),
                     _ => true,
                 };
                 if shown && let Some(name) = present::key_name(menu, *action) {

@@ -236,6 +236,14 @@ impl Theme {
         })
     }
 
+    /// The first `snapshots` widget, if the theme has one.
+    pub fn snapshots(&self) -> Option<(&Widget, &SnapshotsSpec)> {
+        self.widgets.iter().find_map(|w| match &w.kind {
+            WidgetKind::Snapshots(spec) => Some((w, spec)),
+            _ => None,
+        })
+    }
+
     /// A built-in theme (`default-list`, `default-grid`), as
     /// [`load`] reads it when nothing on the ESP replaces it.
     #[must_use]
@@ -291,7 +299,7 @@ impl Widget {
             WidgetKind::Clock(_) => "clock",
             WidgetKind::Hints(_) => "hints",
             WidgetKind::Details(_) => "details",
-            WidgetKind::Snapshots => "snapshots",
+            WidgetKind::Snapshots(_) => "snapshots",
             WidgetKind::Message(_) => "message",
         }
     }
@@ -314,8 +322,8 @@ pub enum WidgetKind {
     Hints(HintsSpec),
     /// What the selected entry boots.
     Details(DetailsSpec),
-    /// The snapshot list (M6): read, not drawn yet.
-    Snapshots,
+    /// How the snapshot list looks when it is open.
+    Snapshots(SnapshotsSpec),
     /// The banner for problems with the configuration, entries or theme.
     Message(MessageSpec),
 }
@@ -392,6 +400,63 @@ pub enum DetailField {
 pub struct DetailsSpec {
     pub style: TextSpec,
     pub fields: Vec<DetailField>,
+}
+
+/// Where the snapshot list opens (DESIGN.md, In the menu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SnapshotStyle {
+    /// A card over the dimmed menu screen: in the middle, unless the
+    /// widget sets a size.
+    #[default]
+    Overlay,
+    /// A card where the widget is placed, with the menu screen around it
+    /// as it was.
+    Panel,
+}
+
+/// A row's colours in one state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RowStyle {
+    pub background: Option<ColorSpec>,
+    pub text: Option<ColorSpec>,
+}
+
+/// The snapshot list: a card holding a grid of columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotsSpec {
+    pub style: SnapshotStyle,
+    /// As `catnip_core::snapshot::format_date`.
+    pub date_format: String,
+    /// A font role; columns line up in any font, best in a monospace one.
+    pub font: String,
+    pub color: ColorSpec,
+    pub background: Paint,
+    pub border: Border,
+    /// Logical pixels between the card's edge and the grid.
+    pub padding: i32,
+    /// The chosen row: by default `$accent` behind `$on_accent`.
+    pub selected: RowStyle,
+    /// Snapshots that cannot boot, and the column names: `$muted`.
+    pub disabled: RowStyle,
+}
+
+impl Default for SnapshotsSpec {
+    fn default() -> Self {
+        Self {
+            style: SnapshotStyle::Overlay,
+            date_format: catnip_core::snapshot::DATE_FORMAT.into(),
+            font: "mono".into(),
+            color: ColorSpec::palette("text"),
+            background: Paint::Solid(ColorSpec::palette("surface")),
+            border: Border { width: Some(1), color: Some(ColorSpec::palette("border")), radius: Some(14) },
+            padding: 22,
+            selected: RowStyle {
+                background: Some(ColorSpec::palette("accent")),
+                text: Some(ColorSpec::palette("on_accent")),
+            },
+            disabled: RowStyle { background: None, text: Some(ColorSpec::palette("muted")) },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -10,7 +10,7 @@
 //!   Catnip 0.2.0
 //!   catnip.toml:12:9: unknown key `timout` (P: details)   <- banner, if any problems
 //!
-//!    Arch Linux  6.12.10-arch1-1                <- list, selected row highlighted
+//!    Arch Linux  6.12.10-arch1-1  3 snapshots   <- list, selected row highlighted
 //!       Arch Linux (fallback)                   <- a sub-entry
 //!    Windows Boot Manager
 //!
@@ -22,8 +22,9 @@
 //!   Up/Down select   Enter boot   L log   P problems   <- from the key bindings
 //! ```
 //!
-//! The editor's layout is [`EditorLayout`]'s. Nothing is ever written to the
-//! last row or the last column, where some consoles scroll.
+//! The editor's layout is [`EditorLayout`]'s, the snapshot list's
+//! [`SnapshotLayout`]'s. Nothing is ever written to the last row or the
+//! last column, where some consoles scroll.
 
 use alloc::format;
 use alloc::string::String;
@@ -32,7 +33,8 @@ use core::fmt::Write;
 
 use catnip_core::diag::Severity;
 use catnip_core::menu::{self, Menu, Redraw, View};
-use catnip_core::present::{self, EditorLayout, Row, Tone};
+use catnip_core::present::{self, EditorLayout, Row, SnapshotLayout, Tone};
+use catnip_core::snapshot;
 use catnip_core::text::{fit, wrap};
 use uefi::proto::console::text::{Color, Output};
 
@@ -53,9 +55,11 @@ pub struct Tui {
     top: usize,
     /// The screen row of the list's first line: one lower under a banner.
     list_top: usize,
-    /// The editor rows on screen, by screen row, to rewrite only changed ones.
+    /// The editor or snapshot list rows on screen, by screen row, to
+    /// rewrite only changed ones.
     drawn: Vec<Option<Row>>,
     editor: EditorLayout,
+    snapshots: SnapshotLayout,
 }
 
 /// The console colour of a tone.
@@ -87,6 +91,7 @@ impl Tui {
             list_top: LIST_TOP,
             drawn: Vec::new(),
             editor: EditorLayout::new(),
+            snapshots: SnapshotLayout::new(),
         }
     }
 
@@ -104,6 +109,12 @@ impl Tui {
         if matches!(menu.view(), View::Editor) {
             if redraw.editor {
                 self.draw_editor(menu);
+            }
+            return;
+        }
+        if matches!(menu.view(), View::Snapshots) {
+            if redraw.snapshots {
+                self.draw_snapshots(menu);
             }
             return;
         }
@@ -153,6 +164,11 @@ impl Tui {
             self.draw_editor(menu);
             return;
         }
+        if matches!(menu.view(), View::Snapshots) {
+            self.snapshots.reset();
+            self.draw_snapshots(menu);
+            return;
+        }
         screen::with(|out| {
             match menu.view() {
                 View::Menu => {
@@ -181,7 +197,7 @@ impl Tui {
                         put(out, 1, 2 + row, color(*tone), line);
                     }
                 }
-                View::Editor => {}
+                View::Editor | View::Snapshots => {}
                 View::Error(report) => {
                     let width = cols - 2 * MARGIN;
                     let _ = out.set_color(Color::White, Color::Red);
@@ -206,6 +222,17 @@ impl Tui {
         let Some(editor) = menu.editor() else { return };
         // Every row but the console's last.
         let rows = self.editor.rows(editor, width, self.rows - 1);
+        self.draw_rows(rows);
+    }
+
+    /// Draws the snapshot list, writing only the rows that changed.
+    fn draw_snapshots(&mut self, menu: &mut Menu) {
+        let rows = self.snapshots.rows(menu, self.width(), self.rows - 1, snapshot::DATE_FORMAT);
+        self.draw_rows(rows);
+    }
+
+    /// Writes the rows of a grid that differ from what is on screen.
+    fn draw_rows(&mut self, rows: Vec<Row>) {
         self.drawn.resize(rows.len(), None);
         screen::with(|out| {
             for (y, row) in rows.into_iter().enumerate() {
@@ -264,6 +291,9 @@ impl Tui {
             parts.push((format!(" {indent}{}", entry.title), Color::LightGray));
             if let Some(subtitle) = &entry.subtitle {
                 parts.push((format!("  {subtitle}"), Color::DarkGray));
+            }
+            if let Some(count) = present::snapshot_count(entry) {
+                parts.push((format!("  {count}"), Color::DarkGray));
             }
             if entry.is_bad() {
                 parts.push(("  (no tries left)".into(), Color::Yellow));

@@ -1,0 +1,21 @@
+#!/bin/bash
+
+build() {
+    add_module overlay
+    # awk, stat and mount --move come with the base hook.
+    add_runscript
+}
+
+help() {
+    cat <<HELPEOF
+Boots read-only btrfs snapshots that Catnip lists (catnip.overlay=1 on the
+kernel command line) with a writable root: the snapshot is the lower layer of
+an overlay whose upper layer is in memory, so every change to / is gone at
+reboot. Without catnip.overlay=1 it does nothing.
+
+Put it after 'filesystems' in HOOKS, for busybox-based images. Images built
+with the 'systemd' hook use 'sd-catnip-overlay' instead.
+HELPEOF
+}
+
+# vim: set ft=sh ts=4 sw=4 et:

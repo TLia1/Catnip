@@ -6,9 +6,9 @@
 //!
 //! Planned contents (see `docs/DESIGN.md`): the TOML subset and BLS parsers,
 //! the entry model and discovery, the snapshot manifest, the menu state
-//! machine, the line editor and the `Platform` trait. As of M3 it holds all
-//! of these but the snapshot manifest and the `Platform` trait, whose file
-//! half is [`discover::Storage`].
+//! machine, the line editor and the `Platform` trait. As of M6 it holds all
+//! of these but the `Platform` trait, whose file half is
+//! [`discover::Storage`].
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -32,6 +32,7 @@ pub mod osrel;
 pub mod params;
 pub mod pe;
 pub mod present;
+pub mod snapshot;
 pub mod text;
 pub mod toml;
 pub mod version;

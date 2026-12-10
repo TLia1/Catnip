@@ -1,0 +1,9 @@
+[Unit]
+Description=Sync Catnip's snapshot menu
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# Snapper writes a snapshot's info.xml after making its folder: let it.
+ExecStartPre=/usr/bin/sleep 2
+ExecStart=/usr/bin/catnipctl snapshots sync --quiet

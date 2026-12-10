@@ -1,0 +1,23 @@
+#!/bin/sh
+# Snapper plugin (/usr/lib/snapper/plugins/50-catnip): keeps Catnip's
+# snapshot menu in step with the root configuration's snapshots.
+#
+# Snapper runs plugins as: <event> <subvolume> <fstype> [<number>].
+
+event=$1
+subvolume=$2
+
+[ "$subvolume" = / ] || exit 0
+
+case "$event" in
+create-snapshot-pre)
+    # Before the snapshot is taken, /boot holds the kernel and initramfs
+    # it will need: capture them now, while they match.
+    /usr/bin/catnipctl snapshots capture --quiet
+    ;;
+create-snapshot-post | delete-snapshot-post | modify-snapshot-post | rollback-post)
+    # Not in snapper's way: the sync runs on its own.
+    systemctl start --no-block catnip-snapshots-sync.service
+    ;;
+esac
+exit 0

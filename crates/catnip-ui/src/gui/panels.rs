@@ -4,18 +4,28 @@
 //! a card in the middle. They use the palette's roles (`text`, `accent`,
 //! `error`, ...) and font roles (`mono`, `title`, ...), so they follow
 //! the theme's colours without a theme describing them.
+//!
+//! The snapshot list is a grid too, on a card over the menu screen, in the
+//! colours and font of the theme's `snapshots` widget.
 
 use alloc::vec::Vec;
 
 use catnip_core::menu::{ErrorReport, Menu, View};
-use catnip_core::present::{self, Row, Tone};
+use catnip_core::present::{self, Row, SnapshotLayout, Tone};
 
 use crate::canvas::Canvas;
-use crate::font::Fonts;
+use crate::color::Color;
+use crate::font::{Face, Fonts};
 use crate::geom::Rect;
+use crate::layout;
 
-use super::look::{Faces, Pal};
+use super::look::{Fill, Pal, over};
 use super::{Gui, Screen};
+
+/// How dark the menu screen goes under the snapshot list, in percent.
+const SCRIM: u8 = 55;
+/// The widest the snapshot card grows on its own, logical pixels.
+const SNAPSHOT_WIDTH: i32 = 1000;
 
 /// A grid of mono cells: the editor, the log, the problem list.
 #[derive(Debug, Clone, Copy, Default)]
@@ -64,7 +74,7 @@ impl Gui {
         rows.extend(lines.iter().map(|(tone, line)| present::row(grid.cols, line, *tone)));
         let scene = &mut self.scene;
         for (y, row) in rows.iter().enumerate().take(grid.rows) {
-            draw_grid_row(canvas, &mut scene.fonts, &scene.faces, &scene.pal, &grid, y, row);
+            draw_grid_row(canvas, &mut scene.fonts, scene.faces.mono, &scene.pal, &grid, y, row);
         }
     }
 
@@ -118,7 +128,82 @@ impl Gui {
             let rect = grid.row_rect(y);
             let canvas = if fresh { self.comp.more(rect) } else { self.comp.begin(rect) };
             let scene = &mut self.scene;
-            draw_grid_row(canvas, &mut scene.fonts, &scene.faces, &scene.pal, &grid, y, &row);
+            draw_grid_row(canvas, &mut scene.fonts, scene.faces.mono, &scene.pal, &grid, y, &row);
+            self.drawn[y] = Some(row);
+        }
+    }
+
+    /// The base of the snapshot list: the menu screen as it stands, dimmed
+    /// for an overlay, and the empty card. Sets the grid the rows go in.
+    pub(super) fn snapshot_base(&mut self, menu: &mut Menu) {
+        let full = self.comp.bounds();
+        self.place(menu);
+        self.base = Some(Screen::Snapshots);
+        let m = self.margin();
+        let canvas = self.comp.base();
+        self.scene.paint_base(canvas, menu);
+        self.scene.paint_live(canvas, menu, full);
+        let look = self.scene.snapshots.clone();
+        if look.dim {
+            canvas.fill(full, Color::BLACK.with_opacity(SCRIM));
+        }
+        let fonts = &mut self.scene.fonts;
+        let metrics = fonts.metrics(look.face);
+        let advance = fonts.advance(look.face, '0').max(64);
+        let line = metrics.height().max(1);
+        // The card: as the widget sizes it, or wide enough for a long
+        // description and tall enough for every row, inside the margins.
+        let scale = self.scene.scale;
+        let res = |l, parent| layout::resolve(l, parent, scale);
+        let max_w = look.max_width.and_then(|l| res(l, full.w)).unwrap_or(full.w - 2 * m).clamp(0, full.w);
+        let max_h = look.max_height.and_then(|l| res(l, full.h)).unwrap_or(full.h - 2 * m).clamp(0, full.h);
+        let count = menu.snapshot_list().map_or(1, |list| list.rows.len());
+        // The layout's first row is a gap; the card's padding is one already.
+        let lines = SnapshotLayout::height_for(count) as i32 - 1;
+        let w = res(look.size[0], full.w).unwrap_or(layout::px(SNAPSHOT_WIDTH, scale)).clamp(0, max_w);
+        let h = res(look.size[1], full.h).unwrap_or(lines * line + 2 * look.padding).clamp(0, max_h);
+        let offset = (res(look.offset[0], full.w).unwrap_or(0), res(look.offset[1], full.h).unwrap_or(0));
+        let (card, _) = layout::clamp(layout::place(look.anchor, offset, (w, h), full), full);
+        // Opaque, whatever the theme's colours: the menu must not show
+        // through the rows.
+        let below = self.scene.backdrop.tone();
+        let background = match look.background {
+            Fill::Solid(c) => Fill::Solid(over(c, below)),
+            Fill::Linear { from, to, angle } => Fill::Linear { from: over(from, below), to: over(to, below), angle },
+        };
+        super::paint::fill(canvas, card, look.radius, background, None);
+        if let Some(stroke) = look.line {
+            canvas.stroke_rounded(card, look.radius, stroke.width, stroke.color);
+        }
+        let area = card.inset(look.padding);
+        self.grid = Grid {
+            area,
+            cols: ((area.w.max(0) * 64 / advance).max(20)) as usize,
+            rows: ((area.h / line).max(1)) as usize,
+            advance,
+            line,
+            ascent: metrics.ascent,
+        };
+    }
+
+    /// Draws the snapshot rows that changed since the last time. `fresh`:
+    /// the whole screen was just restored, rows included.
+    pub(super) fn draw_snapshot_rows(&mut self, menu: &mut Menu, fresh: bool) {
+        let grid = self.grid;
+        let format = core::mem::take(&mut self.scene.snapshots.date_format);
+        // One row more: the layout's first is a gap, left out.
+        let rows = self.snapshots.rows(menu, grid.cols, grid.rows + 1, &format);
+        self.scene.snapshots.date_format = format;
+        self.drawn.resize(grid.rows, None);
+        for (y, row) in rows.into_iter().skip(1).enumerate().take(grid.rows) {
+            if self.drawn[y].as_ref() == Some(&row) {
+                continue;
+            }
+            let rect = grid.row_rect(y);
+            let canvas = if fresh { self.comp.more(rect) } else { self.comp.begin(rect) };
+            let scene = &mut self.scene;
+            let look = &scene.snapshots;
+            draw_grid_row(canvas, &mut scene.fonts, look.face, &look.pal, &grid, y, &row);
             self.drawn[y] = Some(row);
         }
     }
@@ -189,9 +274,9 @@ fn tone_color(pal: &Pal, tone: Tone) -> crate::color::Color {
 
 /// Draws one grid row, cell by cell so columns line up whatever font
 /// draws each character.
-fn draw_grid_row(canvas: &mut Canvas, fonts: &mut Fonts, faces: &Faces, pal: &Pal, grid: &Grid, y: usize, row: &Row) {
+fn draw_grid_row(canvas: &mut Canvas, fonts: &mut Fonts, face: Face, pal: &Pal, grid: &Grid, y: usize, row: &Row) {
     let rect = grid.row_rect(y);
-    let baseline = rect.y + grid.ascent + (grid.line - fonts.metrics(faces.mono).height()) / 2;
+    let baseline = rect.y + grid.ascent + (grid.line - fonts.metrics(face).height()) / 2;
     let mut col = 0;
     let mut buf = [0u8; 4];
     for seg in row {
@@ -203,7 +288,7 @@ fn draw_grid_row(canvas: &mut Canvas, fonts: &mut Fonts, faces: &Faces, pal: &Pa
         }
         for (i, c) in seg.text.chars().enumerate() {
             if c != ' ' {
-                fonts.draw(canvas, faces.mono, grid.cell_x(col + i), baseline, c.encode_utf8(&mut buf), color);
+                fonts.draw(canvas, face, grid.cell_x(col + i), baseline, c.encode_utf8(&mut buf), color);
             }
         }
         col += len;

@@ -8,6 +8,9 @@ firmware_vendor = "EDK II"
 secure_boot = "disabled"
 # Shown in the theme's banner and problem list.
 problems = ["catnip.toml:12:1: unknown key `boot.timout`; did you mean `timeout`?"]
+# Snapshots are written as catnipctl writes /EFI/catnip/snapshots.toml.
+version = 1
+generated = "2026-12-10T09:12:00+01:00"
 
 [[entry]]
 id = "arch"
@@ -66,3 +69,68 @@ kind = "reboot"
 id = "shutdown"
 title = "Shut down"
 kind = "shutdown"
+
+[[group]]
+id = "root"
+attach = "arch"
+provider = "snapper"
+
+[[snapshot]]
+group = "root"
+number = 143
+title = "pacman -Syu"
+date = "2026-12-08T21:16:40+01:00"
+kind = "post"
+pre = 142
+kernel_version = "6.12.10-arch1-1"
+kernel = "/EFI/catnip/store/8b20aaa040c2bbe6fc748368159bb71e9e486ad2522e3ba7ed819048d59fb8b7-vmlinuz-linux"
+initrd = ["/EFI/catnip/store/a2bc6c691a8347b40abf6cbbc0be6cd5cf9ffeec387c05eb449ec9dac7d733a4-intel-ucode.img", "/EFI/catnip/store/d40df0a42bff53cc9a14d5768b27d99ad7f0daca7a07611a98a504f22b446d8b-initramfs-linux.img"]
+options = "root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00d rw rootflags=subvol=/@snapshots/143/snapshot quiet catnip.overlay=1"
+readonly = true
+
+[[snapshot]]
+group = "root"
+number = 142
+title = "pacman -Syu"
+date = "2026-12-08T21:14:02+01:00"
+kind = "pre"
+kernel_version = "6.12.4-arch1-1"
+kernel = "/EFI/catnip/store/f3b3d174497327063352e7f1a88792fdc681e8d283cc034cc28465346091a382-vmlinuz-linux"
+initrd = ["/EFI/catnip/store/a2bc6c691a8347b40abf6cbbc0be6cd5cf9ffeec387c05eb449ec9dac7d733a4-intel-ucode.img", "/EFI/catnip/store/36b26e5f8084ba7eed9d567f8173176a70850ab7e3bc3bee0e6875b1c407418a-initramfs-linux.img"]
+options = "root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00d rw rootflags=subvol=/@snapshots/142/snapshot quiet catnip.overlay=1"
+readonly = true
+
+[[snapshot]]
+group = "root"
+number = 141
+title = "timeline"
+date = "2026-12-08T09:00:00+01:00"
+kind = "single"
+kernel_version = "6.12.4-arch1-1"
+kernel = "/EFI/catnip/store/f3b3d174497327063352e7f1a88792fdc681e8d283cc034cc28465346091a382-vmlinuz-linux"
+initrd = ["/EFI/catnip/store/a2bc6c691a8347b40abf6cbbc0be6cd5cf9ffeec387c05eb449ec9dac7d733a4-intel-ucode.img", "/EFI/catnip/store/36b26e5f8084ba7eed9d567f8173176a70850ab7e3bc3bee0e6875b1c407418a-initramfs-linux.img"]
+options = "root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00d rw rootflags=subvol=/@snapshots/141/snapshot quiet catnip.overlay=1"
+readonly = true
+
+[[snapshot]]
+group = "root"
+number = 138
+title = "before trying the nvidia driver"
+date = "2026-12-05T18:30:12+01:00"
+kind = "single"
+kernel_version = "6.12.4-arch1-1"
+kernel = "/EFI/catnip/store/f3b3d174497327063352e7f1a88792fdc681e8d283cc034cc28465346091a382-vmlinuz-linux"
+initrd = ["/EFI/catnip/store/a2bc6c691a8347b40abf6cbbc0be6cd5cf9ffeec387c05eb449ec9dac7d733a4-intel-ucode.img", "/EFI/catnip/store/36b26e5f8084ba7eed9d567f8173176a70850ab7e3bc3bee0e6875b1c407418a-initramfs-linux.img"]
+options = "root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00d rw rootflags=subvol=/@snapshots/138/snapshot quiet catnip.overlay=1"
+readonly = true
+
+[[snapshot]]
+group = "root"
+number = 131
+title = "timeline"
+date = "2026-11-24T09:00:00+01:00"
+kind = "single"
+kernel_version = "6.11.9-arch1-1"
+options = "root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00d rw rootflags=subvol=/@snapshots/131/snapshot quiet catnip.overlay=1"
+readonly = true
+unavailable = "no initramfs was captured for 6.11.9-arch1-1"

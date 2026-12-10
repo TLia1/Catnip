@@ -156,7 +156,8 @@ catnip/
 │   └── catnip-preview/     # std: desktop window that renders a theme with fake entries
 ├── themes/                 # bundled themes: default-list, default-grid
 ├── assets/                 # fallback bitmap font, generic icons
-├── initramfs/              # mkinitcpio hook + dracut module for read-only snapshots
+├── initramfs/              # mkinitcpio hooks + dracut module for read-only snapshots
+├── packaging/              # pacman hooks, snapper plugin, systemd units
 ├── xtask/                  # cargo xtask build | run | test | disk
 ├── tests/                  # QEMU integration tests, golden screenshots, fixtures
 └── docs/
@@ -183,7 +184,7 @@ Behaviour lives in `catnip.toml`, looks live in a theme folder, and generated da
 | `/EFI/catnip/themes/<name>/` | `theme.toml`, images, fonts, icons | The user or theme packages |
 | `/EFI/catnip/icons/` | Shared icon set, used when a theme has none | Catnip package |
 | `/EFI/catnip/snapshots.toml` (+ `.bak`) | Snapshot manifest | `catnipctl snapshots sync` only |
-| `/EFI/catnip/store/` | Content-addressed kernels and initrds for snapshots | `catnipctl` only |
+| `/EFI/catnip/store/` | Content-addressed kernels and initrds for snapshots, and `captured.toml`, the index of what was captured | `catnipctl` only |
 | `/EFI/catnip/drivers/` | Optional EFI filesystem drivers | The user |
 | `/loader/entries/*.conf` | BLS Type #1 entries | `kernel-install`, distro hooks |
 | `/EFI/Linux/*.efi` | Unified Kernel Images | `ukify`, mkinitcpio, dracut |
@@ -374,11 +375,12 @@ A snapshot from two weeks ago contains `/usr/lib/modules/` for the kernel of two
 ### The three parts
 
 1. **`catnipctl snapshots sync`** (Linux, runs after every snapshot create or delete, and after kernel updates)
-    - Lists snapshots through a provider: snapper (`snapper --jsonout list`), Timeshift's btrfs layout, or plain subvolumes matching a glob. ZFS boot environments can be a later provider.
-    - For each snapshot, finds its kernel version, then the matching files. On Arch, `vmlinuz` ships inside the snapshot at `/usr/lib/modules/<version>/vmlinuz`. The initramfs is generated into `/boot`, so a pre-snapshot hook copies the current one into the store at snapshot time.
-    - Copies files into `/EFI/catnip/store/<sha256>-<name>`. Content addressing means 30 snapshots sharing one kernel cost one copy.
-    - Writes `snapshots.toml` to a temp file, then renames it over the old one, keeping the previous file as `snapshots.toml.bak`.
-    - `catnipctl snapshots gc` deletes store files no manifest references. A size budget (`store_max_mb` in `catnipctl`'s own config) drops the oldest snapshots from the manifest first and says so.
+    - Lists snapshots through a provider: snapper (each snapshot's `info.xml`, read directly, so the `snapper` binary is not needed), Timeshift's btrfs layout (`<date>/@` and `info.json`), or plain numbered folders (`directory`). ZFS boot environments can be a later provider.
+    - For each snapshot, finds its kernel version: the newest `/usr/lib/modules/<version>/vmlinuz` inside the snapshot whose `pkgbase` is the parent entry's kernel package (`linux` for `/vmlinuz-linux`). The initramfs is generated into `/boot` and is not in the snapshot, so `catnipctl snapshots capture` copies the parent entry's current kernel and initrds into the store before each snapshot and each kernel update (the snapper plugin and the pacman hook run it), and records them in `store/captured.toml` under the entry and the kernel version from the bzImage header. A snapshot boots the capture of its own kernel version; a snapshot whose version was never captured is listed with the reason and cannot boot.
+    - Copies files into `/EFI/catnip/store/<sha256>-<name>` (written to a temp file, synced, then renamed). Content addressing means 30 snapshots sharing one kernel cost one copy.
+    - Each snapshot's subvolume comes from the mount table (the mount's btrfs root plus the rest of the path), or from a `subvolume` template in the settings; `readonly` from `btrfs property get`.
+    - Writes `snapshots.toml` to a temp file, parses it back with the bootloader's parser, then renames it over the old one, keeping the previous file as `snapshots.toml.bak`. A manifest that would only differ in `generated` is left alone.
+    - A size budget (`store_max_mb`) keeps the current kernels and drops the oldest snapshots from the manifest first, and says so. Then store files and captures that nothing references are removed; `catnipctl snapshots gc` does only that.
 2. **The manifest** (`/EFI/catnip/snapshots.toml`, generated, never edited by hand)
 3. **The bootloader side**: parse the manifest, attach each group to its parent entry, show the submenu, boot.
 
@@ -395,9 +397,9 @@ provider = "snapper"
 [[snapshot]]
 group = "root"
 number = 142
-title = "pre: pacman -Syu"
+title = "pacman -Syu"
 date = "2026-12-08T21:14:00Z"   # ISO 8601, sorts as a string
-kind = "pre"                    # single | pre | post | timeshift | manual
+kind = "pre"                    # single | pre | post | timeshift | manual; a post has pre = N
 kernel_version = "6.12.4-arch1-1"
 kernel = "/EFI/catnip/store/9f2c…-vmlinuz"
 initrd = ["/EFI/catnip/store/77de…-intel-ucode.img", "/EFI/catnip/store/1ab3…-initramfs.img"]
@@ -405,20 +407,46 @@ options = "root=PARTUUID=… rw rootflags=subvol=/@snapshots/142/snapshot quiet 
 readonly = true
 ```
 
-`catnipctl` builds `options` from the parent entry's command line by replacing the `subvol=` (or `subvolid=`) part of `rootflags`, or adding one. The bootloader does no string surgery on command lines.
+`catnipctl` builds `options` from the parent entry's command line by replacing the `subvol=` (or `subvolid=`) part of `rootflags`, or adding one, and appends `catnip.overlay=1` to read-only snapshots. The bootloader does no string surgery on command lines. A snapshot that cannot boot carries `unavailable = "reason"` instead of `kernel`.
+
+`catnipctl`'s own settings live in `/etc/catnip/catnipctl.toml`; without it, snapper's `/.snapshots` is used if it exists, attached to the default entry:
+
+```toml
+[snapshots]
+store_max_mb = 1024                 # the kernel store's budget on the ESP
+
+[[snapshots.group]]
+id = "root"                         # part of each snapshot's entry id
+provider = "snapper"                # snapper | timeshift | directory
+path = "/.snapshots"
+attach = "@default"                 # an entry id, a glob, or @default
+# subvolume = "/@snapshots/{name}/snapshot"   # when the mount table cannot tell
+```
+
+`catnip.toml`'s `snapshots = "root"` on an entry wins over a group's `attach`.
 
 ### In the menu
 
 - The parent entry shows a badge such as "42 snapshots". The `snapshots` key (default `s` or `Tab`) opens the list.
-- Each row shows date, description, kernel version and kind. Snapper pre/post pairs are grouped on one row with two boot targets.
-- In the grid layout the list opens as an overlay panel; themes style it with the `snapshots` widget.
-- A snapshot whose store files are missing stays visible but disabled, with the reason.
+- Each row shows date, kind, kernel version and description, newest first. Snapper pre/post pairs are grouped on one row with two boot targets: Left and Right pick the `pre` or the `post`.
+- The list opens as a card over the dimmed menu (`style = "overlay"`, the default), or as a panel placed like any widget (`style = "panel"`); themes style it with the `snapshots` widget. Enter boots the selected snapshot, `e` edits its command line first, Esc goes back.
+- A snapshot that cannot boot (no capture of its kernel, store files missing) stays visible but disabled, with the reason.
 
 ### Booting a read-only snapshot
 
-Snapper snapshots are read-only, and systemd cannot boot cleanly on a read-only root. Catnip ships a small initramfs hook (mkinitcpio hook and dracut module) that runs when the command line has `catnip.overlay=1`. It mounts the snapshot as the lower layer of an overlayfs with a tmpfs upper layer, so the system runs normally and every change disappears at reboot.
+Snapper snapshots are read-only, and systemd cannot boot cleanly on a read-only root. Catnip ships a small initramfs hook that runs when the command line has `catnip.overlay=1`. It mounts the snapshot read-only as the lower layer of an overlayfs with a tmpfs upper layer (under `/run/catnip`), so the system runs normally and every change disappears at reboot. Other file systems in `fstab`, such as `/home`, mount as usual.
 
-Before booting one, Catnip shows a one-line notice: changes will be discarded; run `snapper rollback` (or `catnipctl rollback`) to make this snapshot permanent. The hook must be in the initramfs that gets captured into the store, which `catnipctl doctor` checks.
+| Initramfs | Hook | How |
+| --- | --- | --- |
+| mkinitcpio, busybox (`base udev …`) | `catnip-overlay`, after `filesystems` | Wraps `mount_handler`: the root mounts on `/run/catnip/lower`, the overlay on the new root, and the snapshot's `fstab` line for `/` is commented out in the upper layer so systemd does not remount the overlay with btrfs options. If the overlay fails, the snapshot boots read-only. |
+| mkinitcpio, systemd (`base systemd …`) | `sd-catnip-overlay` | `catnip-overlay.service`, conditioned on `catnip.overlay=1`, runs `systemd-volatile-root overlay /sysroot` before `initrd-root-fs.target` |
+| dracut | `90catnip-overlay` (`add_dracutmodules+=" catnip-overlay "`) | A `pre-pivot` hook moves `$NEWROOT` under the overlay, as the busybox hook does |
+
+The snapshot list carries a one-line notice for the selected snapshot: a read-only one says that changes vanish at reboot and that `catnipctl rollback N` keeps it. The hook must be in the initramfs that gets captured into the store; `catnipctl snapshots capture` warns when `lsinitcpio` or `lsinitrd` shows it is missing (`catnipctl doctor` will check it too).
+
+### Rolling back
+
+`catnipctl rollback NUMBER` makes a snapshot the system its entry boots, then resyncs. On a flat layout (the entry boots `rootflags=subvol=@`) it mounts the top level of the file system, renames `@` to `@.pre-rollback-<date>` and puts a writable snapshot of the chosen one in its place, undoing the renames if a step fails. An entry that boots the default subvolume gets `snapper rollback NUMBER` instead. When the snapshot's kernel differs from the installed one, the captured kernel and initramfs are copied back over the entry's files on the ESP, so the next boot matches the restored `/usr/lib/modules`. `--dry-run` prints the plan; without a terminal, `--yes` is required.
 
 ### Later: native discovery
 
@@ -698,7 +726,7 @@ color = "$muted/40"
 | `clock` | Time from the firmware clock | `format` |
 | `hints` | Key legend built from the active bindings | `keys`, `separator` |
 | `details` | Selected entry's kernel, version, command line | `fields`, `font` |
-| `snapshots` | Snapshot list panel or overlay (read now, drawn from M6) | `style`, `date_format`, `row.*` |
+| `snapshots` | Snapshot list, as a card over the dimmed menu or a placed panel | `style` (`overlay` or `panel`), `date_format`, `font`, `color`, `background`, `border`, `padding`, `row.selected`, `row.disabled` |
 | `message` | Error and warning banner | colours per level |
 
 A theme without a `menu` widget is invalid. Widgets draw in file order, so later ones sit on top.
@@ -771,7 +799,7 @@ loop {
 
 ### States
 
-The states are `Menu`, `SnapshotList`, `Editor`, `PasswordPrompt`, `ConfirmReadOnly`, `LogViewer` and `ErrorDialog`. Each state owns its key handling. Esc always goes back one level, and from `Menu` it only stops the countdown.
+The states are `Menu`, `SnapshotList`, `Editor`, `PasswordPrompt`, `LogViewer` and `ErrorDialog`. Each state owns its key handling. Esc always goes back one level, and from `Menu` it only stops the countdown.
 
 ### Default keys
 
@@ -938,9 +966,9 @@ Three programs surround the bootloader: `catnipctl` manages it from Linux, `catn
 | `catnipctl check` | Parses config, theme and manifest with the bootloader's own parser and prints every diagnostic |
 | `catnipctl entries list \| set-default ID \| oneshot ID` | Manages `LoaderEntryDefault` and `LoaderEntryOneShot` |
 | `catnipctl theme list \| apply NAME \| preview NAME` | Installs, switches and previews themes |
-| `catnipctl snapshots sync \| list \| gc` | Rebuilds the manifest and kernel store, removes unreferenced files |
+| `catnipctl snapshots sync \| capture \| list \| gc` | Rebuilds the manifest and kernel store; copies the current kernels into the store before a snapshot or update; prints the list; removes unreferenced files |
 | `catnipctl overrides list \| clear \| promote ID` | Manages command-line edits saved from the menu |
-| `catnipctl rollback NUMBER` | Wraps `snapper rollback` and resyncs snapshots |
+| `catnipctl rollback NUMBER` | Makes a snapshot the root again (renaming subvolumes, or `snapper rollback` on the default-subvolume layout), restores its kernel, and resyncs snapshots |
 | `catnipctl doctor` | Checks ESP free space, store size, missing files, the overlay hook in the initramfs, Secure Boot keys |
 
 Install safety: `install` adds Catnip as an extra NVRAM entry and leaves the current bootloader and the boot order alone unless `--set-first` is passed.
@@ -948,14 +976,13 @@ Install safety: `install` adds Catnip as an extra NVRAM entry and leaves the cur
 ### Hooks
 
 - pacman hook on the `catnip` package → `catnipctl update`.
-- pacman hook on kernel and initramfs changes → `catnipctl snapshots sync`.
-- snapper: a plugin script on snapshot create and delete, or a systemd `.path` unit watching `/.snapshots` as a fallback.
-- Timeshift: a systemd `.path` unit on its snapshot directory.
-- Pre-snapshot hook: copies the current initramfs into the store before snapper takes the snapshot.
+- pacman hooks on kernel and initramfs changes (`packaging/pacman`): `00-catnip-capture.hook` before the transaction → `catnipctl snapshots capture`, so the store holds what snap-pac's pre snapshot will need; `95-catnip-sync.hook` after the initramfs is rebuilt → `catnipctl snapshots sync`.
+- snapper: a plugin (`packaging/snapper/50-catnip`, installed in `/usr/lib/snapper/plugins/`) captures before each snapshot of `/` and starts `catnip-snapshots-sync.service` after a create, delete or rollback; `catnip-snapshots-sync.path` watching `/.snapshots` is the fallback.
+- Timeshift: a copy of the `.path` unit with `PathChanged=` on its snapshot directory.
 
 ### catnip-preview
 
-- A desktop window (`minifb`, loading X11 or Wayland at run time) that drives `catnip-ui`'s `Gui` and `catnip-core`'s `Menu` directly, over fixture entries from a TOML file; drawing needs no `Platform`. Snapshot fixtures come with M6.
+- A desktop window (`minifb`, loading X11 or Wayland at run time) that drives `catnip-ui`'s `Gui` and `catnip-core`'s `Menu` directly, over fixture entries from a TOML file; drawing needs no `Platform`. The fixtures may carry a snapshot manifest's `[[group]]` and `[[snapshot]]` tables, which attach as at boot.
 - Hot reload on file change, keyboard navigation, resolution and scale presets.
 - `--screenshot out.png` renders one frame headless, for CI golden tests and the theme gallery.
 

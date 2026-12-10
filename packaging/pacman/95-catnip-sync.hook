@@ -1,0 +1,16 @@
+# After the initramfs is rebuilt (90-mkinitcpio-install.hook): capture the
+# new kernel and rebuild Catnip's snapshot menu.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/initcpio/*
+Target = usr/lib/dracut/*
+Target = boot/*-ucode.img
+
+[Action]
+Description = Syncing Catnip's snapshot menu...
+When = PostTransaction
+Exec = /usr/bin/catnipctl snapshots sync --quiet

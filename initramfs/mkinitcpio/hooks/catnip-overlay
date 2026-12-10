@@ -1,0 +1,51 @@
+#!/usr/bin/ash
+# Catnip's overlay for read-only snapshots (DESIGN.md, Booting a read-only
+# snapshot). With catnip.overlay=1 on the kernel command line, which Catnip
+# adds to the snapshots it lists, the snapshot is mounted read-only on
+# /run/catnip/lower, a tmpfs on /run/catnip/rw takes the writes, and the
+# overlay of the two becomes the root. Everything written to / is gone at
+# reboot; other file systems in fstab (/home...) mount as usual.
+
+# Where the layers go; /run moves into the booted system with them.
+catnip_run=${catnip_run:-/run/catnip}
+
+run_hook() {
+    [ "$(getarg catnip.overlay)" = 1 ] || return 0
+    catnip_mount_handler=$mount_handler
+    mount_handler=catnip_overlay_mount_handler
+}
+
+# Mounts the root on $1 as the handler before it would, but as the lower
+# layer of an overlay.
+catnip_overlay_mount_handler() {
+    local lower="$catnip_run/lower" rw="$catnip_run/rw"
+    mkdir -p "$lower" "$rw"
+    # The snapshot itself is never written to.
+    rwopt=ro
+    "$catnip_mount_handler" "$lower"
+    if [ "$(stat -c %D "$lower")" = "$(stat -c %D "$catnip_run")" ]; then
+        # Nothing was mounted: the handler said why, and init bails out.
+        return 1
+    fi
+    if ! mount -t tmpfs -o mode=0755 catnip-rw "$rw" ||
+        ! mkdir -p "$rw/upper" "$rw/work" ||
+        ! mount -t overlay -o "lowerdir=$lower,upperdir=$rw/upper,workdir=$rw/work" catnip-overlay "$1"; then
+        err "catnip-overlay: cannot set up the overlay; the snapshot boots with a read-only root"
+        mount --move "$lower" "$1"
+        return 0
+    fi
+    catnip_overlay_fstab "$1/etc/fstab"
+    msg ":: catnip-overlay: / is a snapshot; changes to it are kept in memory until reboot"
+}
+
+# The root is the overlay now: the snapshot's fstab line for / would have
+# systemd remount it with btrfs options, so it is commented out (in the
+# overlay's upper layer: the snapshot is not touched).
+catnip_overlay_fstab() {
+    [ -f "$1" ] || return 0
+    awk '$1 !~ /^#/ && $2 == "/" { print "# catnip-overlay: " $0; next } { print }' "$1" >"$catnip_run/fstab" &&
+        cat "$catnip_run/fstab" >"$1"
+    rm -f "$catnip_run/fstab"
+}
+
+# vim: set ft=sh ts=4 sw=4 et:

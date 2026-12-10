@@ -49,6 +49,16 @@
 //!   `root=PARTUUID=` has a typo gets a warning naming the partition it
 //!   probably meant; the typo is fixed in the editor, the warning goes, and
 //!   the kernel boots with the fixed line.
+//! - **Snapshots** (when a kernel is found), M6's gate in QEMU: the built
+//!   `catnipctl` captures the installed kernel and initramfs into the
+//!   store, as the pacman hook does before an update, and the update then
+//!   replaces both on the ESP (the same kernel under a bumped version, an
+//!   initramfs with another marker). `catnipctl snapshots sync` lists a
+//!   snapper tree whose snapshots hold one version or the other, or one
+//!   never captured. In the menu, `s` opens the list: the pre/post pair
+//!   shares a row, the uncaptured snapshot cannot boot, and the snapshot
+//!   taken before the update boots with the kernel and initramfs it had
+//!   (the old marker), its subvolume and `catnip.overlay=1`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -60,7 +70,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::image::EspFile;
-use crate::{Arch, BuildArgs, TestArgs, build, cargo, image, linux, out_dir, pe, qemu};
+use crate::{Arch, BuildArgs, TestArgs, build, cargo, image, linux, out_dir, pe, qemu, target_dir};
 
 /// OVMF under TCG (no KVM) can take a while to reach the boot manager.
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -95,7 +105,7 @@ const DEBUG: &str = "[debug]\nserial = true\ntest_events = true\n";
 const CONFIG_PATH: &str = "EFI/catnip/catnip.toml";
 
 /// The QEMU tests, by the names `cargo xtask test NAME…` takes.
-const QEMU_TESTS: &[&str] = &["menu", "safe-mode", "graphics", "theme", "linux", "editor"];
+const QEMU_TESTS: &[&str] = &["menu", "safe-mode", "graphics", "theme", "linux", "editor", "snapshots"];
 
 pub fn run(args: &TestArgs) -> Result<ExitCode> {
     for name in &args.tests {
@@ -131,7 +141,7 @@ pub fn run(args: &TestArgs) -> Result<ExitCode> {
     if wanted("theme") {
         theme_test(&efi).context("QEMU theme test")?;
     }
-    if wanted("linux") || wanted("editor") {
+    if wanted("linux") || wanted("editor") || wanted("snapshots") {
         match linux::find_kernel() {
             Some(kernel) => {
                 if wanted("linux") {
@@ -140,9 +150,13 @@ pub fn run(args: &TestArgs) -> Result<ExitCode> {
                 if wanted("editor") {
                     editor_test(&efi, &kernel, &build_args).context("QEMU editor test")?;
                 }
+                if wanted("snapshots") {
+                    snapshots_test(&efi, &kernel, &build_args).context("QEMU snapshots test")?;
+                }
             }
             None => eprintln!(
-                "xtask: skipping the Linux boot and editor tests: no readable kernel found (set CATNIP_TEST_KERNEL to one)"
+                "xtask: skipping the Linux boot, editor and snapshots tests: no readable kernel found \
+                 (set CATNIP_TEST_KERNEL to one)"
             ),
         }
     }
@@ -455,6 +469,189 @@ fn editor_test(efi: &Path, kernel: &Path, build_args: &BuildArgs) -> Result<()> 
     vm.expect_clean_exit()?;
     eprintln!("xtask: editor: the PARTUUID typo was flagged with the right partition, fixed, and booted");
     Ok(())
+}
+
+/// What the initramfs the update brings carries instead of
+/// [`linux::MAIN_MARKER`].
+const UPDATED_MARKER: &str = "main initrd after the update";
+
+/// M6's gate, as far as QEMU goes: a snapshot taken before an update
+/// boots the kernel and initramfs it had, from the store.
+fn snapshots_test(efi: &Path, kernel: &Path, build_args: &BuildArgs) -> Result<()> {
+    eprintln!("xtask: snapshots: booting a snapshot taken before an update, with {}", kernel.display());
+    cargo(&["build", "-p", "catnipctl"])?;
+    let catnipctl = target_dir().join("debug/catnipctl");
+    let out = out_dir(build_args)?;
+    let work = out.join("snapshots-test");
+    if work.exists() {
+        std::fs::remove_dir_all(&work).with_context(|| format!("removing {}", work.display()))?;
+    }
+    let esp = work.join("esp");
+    let tree = work.join("snapshots");
+    let write = |path: &Path, data: &[u8]| -> Result<()> {
+        std::fs::create_dir_all(path.parent().expect("a file in a folder"))?;
+        std::fs::write(path, data).with_context(|| format!("writing {}", path.display()))
+    };
+
+    // Before the update: the installed kernel and the test initrds.
+    let old_kernel = std::fs::read(kernel)?;
+    let (_, old_version) = linux::kernel_version(&old_kernel)?;
+    let (new_kernel, new_version) = linux::bump_version(&old_kernel)?;
+    let linux = linux::esp_files(kernel, None, &out)?;
+    for (path, data) in &linux.files {
+        write(&esp.join(path), data)?;
+    }
+    let root = image::ROOT_PARTUUID;
+    let parent = format!("console=ttyS0 quiet panic=-1 root=PARTUUID={root} rw rootflags=subvol=@,compress=zstd");
+    let initrds: Vec<String> = linux.initrds.iter().map(|i| format!("\"{i}\"")).collect();
+    let config = format!(
+        "{DEBUG}\n[boot]\ntimeout = -1\n\n[[entry]]\nid = \"arch\"\ntitle = \"Arch Linux\"\nkernel = \"{}\"\n\
+         initrd = [{}]\noptions = \"{parent}\"\n",
+        linux.kernel,
+        initrds.join(", ")
+    );
+    write(&esp.join(CONFIG_PATH), config.as_bytes())?;
+    let settings = work.join("catnipctl.toml");
+    let settings_text = format!(
+        "[[snapshots.group]]\nid = \"root\"\nprovider = \"snapper\"\npath = \"{}\"\nattach = \"arch\"\n\
+         subvolume = \"/@snapshots/{{name}}/snapshot\"\n",
+        tree.display()
+    );
+    write(&settings, settings_text.as_bytes())?;
+    // Snapper's layout: N/info.xml, and N/snapshot the root as it was.
+    let snapshot = |number: u32, info: &str, version: &str| -> Result<()> {
+        let dir = tree.join(number.to_string());
+        write(
+            &dir.join("info.xml"),
+            format!("<?xml version=\"1.0\"?>\n<snapshot>\n  <num>{number}</num>\n{info}</snapshot>\n").as_bytes(),
+        )?;
+        let modules = dir.join("snapshot/usr/lib/modules").join(version);
+        write(&modules.join("vmlinuz"), b"the kernel package's copy")?;
+        write(&modules.join("pkgbase"), b"linux\n")
+    };
+    snapshot(
+        140,
+        "  <type>single</type>\n  <date>2026-11-20 08:00:00</date>\n  <description>before trying the nvidia driver</description>\n",
+        "6.1.0-gone",
+    )?;
+    snapshot(
+        141,
+        "  <type>single</type>\n  <date>2026-12-01 08:00:00</date>\n  <description>timeline</description>\n",
+        &old_version,
+    )?;
+    snapshot(
+        142,
+        "  <type>pre</type>\n  <date>2026-12-08 21:14:00</date>\n  <description>pacman -Syu</description>\n",
+        &old_version,
+    )?;
+    let catnipctl = |args: &[&str]| -> Result<String> {
+        let output = std::process::Command::new(&catnipctl)
+            .args(args)
+            .arg("--esp")
+            .arg(&esp)
+            .arg("--settings")
+            .arg(&settings)
+            .output()
+            .context("running catnipctl")?;
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        for line in text.lines() {
+            eprintln!("xtask: snapshots: catnipctl: {line}");
+        }
+        if !output.status.success() {
+            bail!("`catnipctl {}` failed ({})", args.join(" "), output.status);
+        }
+        Ok(text)
+    };
+    // The pacman hook, before the transaction.
+    catnipctl(&["snapshots", "capture"])?;
+
+    // `pacman -Syu`: a new kernel, a new initramfs, and snapper's post.
+    write(&esp.join(linux.kernel.trim_start_matches('/')), &new_kernel)?;
+    let main_initrd = linux.initrds.last().expect("a main initrd").trim_start_matches('/');
+    write(&esp.join(main_initrd), &linux::main_initrd(&out, UPDATED_MARKER)?)?;
+    snapshot(
+        143,
+        "  <type>post</type>\n  <pre_num>142</pre_num>\n  <date>2026-12-08 21:16:00</date>\n  <description>pacman -Syu</description>\n",
+        &new_version,
+    )?;
+    catnipctl(&["snapshots", "sync"])?;
+    let list = catnipctl(&["snapshots", "list"])?;
+    if !list.contains("[cannot boot: no initramfs was captured for 6.1.0-gone]") {
+        bail!("`catnipctl snapshots list` does not say why snapshot 140 cannot boot");
+    }
+
+    let mut files = image::catnip_files(efi, Arch::X86_64)?;
+    files.extend(esp_tree(&esp)?);
+    let disk = image::write_disk_image(efi, "disk-snapshots.img", &files, None)?;
+    let mut vm = Vm::start(&disk, qemu::Display::Offscreen)?;
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(&ready, &["config=ok", "entries=arch,", "default=arch"])?;
+    vm.expect("CATNIP:EVENT frame first us=", STEP_TIMEOUT)?;
+    if vm.saw("CATNIP:EVENT problem") {
+        bail!("the synced manifest has problems\n{}", vm.tail());
+    }
+
+    // Newest first: the update's pair on one row, its pre selected.
+    vm.send(b"s")?;
+    vm.expect("CATNIP:EVENT snapshots id=arch rows=3", STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT snapshot id=snap-root-142 bootable=yes", STEP_TIMEOUT)?;
+    vm.send(RIGHT)?;
+    vm.expect("CATNIP:EVENT snapshot id=snap-root-143 bootable=yes", STEP_TIMEOUT)?;
+    vm.send(LEFT)?;
+    vm.expect("CATNIP:EVENT snapshot id=snap-root-142 bootable=yes", STEP_TIMEOUT)?;
+    vm.send(DOWN)?;
+    vm.expect("CATNIP:EVENT snapshot id=snap-root-141 bootable=yes", STEP_TIMEOUT)?;
+    vm.send(DOWN)?;
+    vm.expect("CATNIP:EVENT snapshot id=snap-root-140 bootable=no", STEP_TIMEOUT)?;
+    vm.send(UP)?;
+    vm.expect("CATNIP:EVENT snapshot id=snap-root-141", STEP_TIMEOUT)?;
+    vm.send(UP)?;
+    vm.expect("CATNIP:EVENT snapshot id=snap-root-142", STEP_TIMEOUT)?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=snap-root-142", STEP_TIMEOUT)?;
+
+    let want = format!(
+        "console=ttyS0 quiet panic=-1 root=PARTUUID={root} rw rootflags=subvol=/@snapshots/142/snapshot,compress=zstd catnip.overlay=1"
+    );
+    let got = vm.expect("CATNIP-INIT cmdline=", LINUX_TIMEOUT)?;
+    let got = got.split_once("CATNIP-INIT cmdline=").map_or("", |(_, rest)| rest.trim());
+    if got != want {
+        bail!("the snapshot booted with `{got}`, not `{want}`");
+    }
+    let early = vm.expect("CATNIP-INIT early=", STEP_TIMEOUT)?;
+    if !early.contains(linux::EARLY_MARKER) {
+        bail!("the snapshot's early initrd did not arrive: {early}");
+    }
+    let main = vm.expect("CATNIP-INIT main=", STEP_TIMEOUT)?;
+    if !main.contains(linux::MAIN_MARKER) {
+        bail!("the snapshot did not boot the initramfs it had before the update: {main}");
+    }
+    vm.expect("CATNIP-INIT poweroff", STEP_TIMEOUT)?;
+    vm.expect_clean_exit()?;
+    eprintln!(
+        "xtask: snapshots: after the update to {new_version}, the snapshot from before it booted {old_version} \
+         and its initramfs from the store, on its own subvolume with the overlay"
+    );
+    Ok(())
+}
+
+/// Every file under `dir`, as ESP files.
+fn esp_tree(dir: &Path) -> Result<Vec<EspFile>> {
+    let mut files = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).with_context(|| format!("listing {}", folder.display()))? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let name = path.strip_prefix(dir)?.to_str().context("a non-UTF-8 file name")?.to_owned();
+            files.push((name, std::fs::read(&path)?));
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 const GRAPHICS_CONFIG: &str = r#"

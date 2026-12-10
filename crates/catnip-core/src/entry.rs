@@ -2,7 +2,8 @@
 //! id, whatever its source (DESIGN.md, Boot entries and discovery). The menu,
 //! the boot paths, the theme and the editor only ever see this.
 //!
-//! Badges and snapshot children arrive with the milestones that use them.
+//! An entry's snapshots ride along with it ([`Entry::snapshots`]); the
+//! snapshot list builds an entry for the one it boots.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -209,6 +210,9 @@ pub enum Origin {
     Auto,
     /// Firmware setup, reboot, shutdown.
     Builtin,
+    /// A filesystem snapshot from `snapshots.toml`, booted from its parent
+    /// entry's snapshot list.
+    Snapshot,
 }
 
 /// Automatic Boot Assessment counters, from `+3-0` in a file name: tries
@@ -241,6 +245,9 @@ pub struct Entry {
     /// then its `ID_LIKE` values: icon names to try after [`Self::icon`]
     /// (DESIGN.md, Icons).
     pub os_ids: Vec<String>,
+    /// Snapshots of this entry's system, newest first: the snapshot list
+    /// (`s` or Tab) shows them (DESIGN.md, Snapshot support).
+    pub snapshots: Vec<crate::snapshot::Snapshot>,
 }
 
 impl Entry {
@@ -257,6 +264,7 @@ impl Entry {
             tries: None,
             icon: None,
             os_ids: Vec::new(),
+            snapshots: Vec::new(),
         }
     }
 

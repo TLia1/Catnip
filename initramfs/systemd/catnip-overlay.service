@@ -1,0 +1,22 @@
+# In a systemd initramfs: a snapshot Catnip boots with catnip.overlay=1 gets
+# a writable root that forgets everything at reboot. Installed as
+# /usr/lib/catnip/catnip-overlay.service; the sd-catnip-overlay mkinitcpio
+# hook puts it in the image.
+
+[Unit]
+Description=Catnip overlay over a read-only snapshot
+DefaultDependencies=no
+ConditionKernelCommandLine=catnip.overlay=1
+AssertPathExists=/etc/initrd-release
+Conflicts=shutdown.target
+After=sysroot.mount
+Before=initrd-root-fs.target shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The mode given here applies unless systemd.volatile= is set as well.
+ExecStart=/usr/lib/systemd/systemd-volatile-root overlay /sysroot
+
+[Install]
+WantedBy=initrd-root-fs.target

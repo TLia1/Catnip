@@ -2,7 +2,7 @@
 
 A UEFI boot manager for Linux-first machines: themed from text files, snapshot-aware, with a safe kernel command-line editor. See [docs/DESIGN.md](docs/DESIGN.md).
 
-**Status: M5 (theme engine).** Catnip reads `/EFI/catnip/catnip.toml`, finds what there is to boot, shows a [graphical menu](#graphics) drawn by a [theme](#themes) (or a text one without a graphics adapter), counts down to the default entry and boots it: Linux through the kernel's EFI stub, with a command line and initrds served over LoadFile2, Unified Kernel Images and any other EFI application by chainloading. A boot that fails shows the EFI status and returns to the menu; `L` or F12 opens the log. `E` opens a [command-line editor](#the-command-line-editor) that boots an edited line once.
+**Status: M6 (snapshots).** Catnip reads `/EFI/catnip/catnip.toml`, finds what there is to boot, shows a [graphical menu](#graphics) drawn by a [theme](#themes) (or a text one without a graphics adapter), counts down to the default entry and boots it: Linux through the kernel's EFI stub, with a command line and initrds served over LoadFile2, Unified Kernel Images and any other EFI application by chainloading. A boot that fails shows the EFI status and returns to the menu; `L` or F12 opens the log. `E` opens a [command-line editor](#the-command-line-editor) that boots an edited line once. `S` or Tab opens an entry's [snapshots](#snapshots), each booted with the kernel and initramfs it was taken with.
 
 Nothing is hard-coded any more. The menu lists, in this order:
 
@@ -79,7 +79,7 @@ theme = "default-grid"   # a folder in /EFI/catnip/themes, or a built-in theme
 palette.accent = "#f5c2e7"
 ```
 
-A theme has a palette, a background (a colour, a gradient or an image), fonts (TrueType `.ttf`, or PSF bitmap fonts), and a list of widgets, each placed by `anchor`, `offset` and `size`: `menu`, `label`, `image`, `rect`, `countdown` (text or a bar), `clock`, `hints`, `details` and `message`. Sizes are logical pixels, scaled with the display, or percentages of the screen such as `"100% - 96"`; labels are templates such as `"{selected.title}"` or `"Booting in {seconds} s"`. A theme can `extends` another and change only what it needs to:
+A theme has a palette, a background (a colour, a gradient or an image), fonts (TrueType `.ttf`, or PSF bitmap fonts), and a list of widgets, each placed by `anchor`, `offset` and `size`: `menu`, `label`, `image`, `rect`, `countdown` (text or a bar), `clock`, `hints`, `details`, `snapshots` and `message`. Sizes are logical pixels, scaled with the display, or percentages of the screen such as `"100% - 96"`; labels are templates such as `"{selected.title}"` or `"Booting in {seconds} s"`. A theme can `extends` another and change only what it needs to:
 
 ```toml
 [theme]
@@ -157,6 +157,72 @@ Not yet: Ctrl+S (saving an edit for later boots) arrives with the overrides in M
 
 Over a serial console (`cargo xtask run --headless`), Ctrl+letter arrives as control codes and always works, but whether the firmware decodes a terminal's Home, End, F-key and Ctrl+arrow sequences depends on the firmware: use Ctrl+A, Ctrl+E, Ctrl+P and Enter.
 
+## Snapshots
+
+Catnip boots btrfs snapshots (snapper, Timeshift, or plain numbered folders) as children of the entry they belong to, which shows a "12 snapshots" badge. `S` or Tab opens the list, newest first; Enter boots the selected one, `E` edits its command line first, Esc goes back. A snapper pre/post pair shares a row, and Left and Right pick the snapshot taken before or after the change.
+
+A snapshot from two weeks ago holds the kernel modules of two weeks ago, so it must boot the kernel of two weeks ago. With the ESP at `/boot`, kernels and initramfs images are not in any snapshot: `catnipctl` copies them into a store on the ESP (`/EFI/catnip/store/<sha256>-<name>`, so snapshots sharing a kernel share its files) before each snapshot and each kernel update, and writes `/EFI/catnip/snapshots.toml`, which the bootloader reads. A snapshot whose kernel was never captured is listed with the reason and cannot boot.
+
+```text
+$ sudo catnipctl snapshots list
+/boot/EFI/catnip/snapshots.toml, written 2026-12-10T16:53:10+01:00
+
+Group "root" (snapper), attached to @default → "arch"
+  No.  Date              Kind         Kernel          Description
+  143  2026-12-08 22:16  post of 142  6.12.5-arch1-1  pacman -Syu
+  142  2026-12-08 22:14  pre          6.12.4-arch1-1  pacman -Syu
+  141  2026-12-01 09:00  single       6.12.4-arch1-1  timeline
+  140  2026-11-20 09:00  single       6.11.9-arch1-1  before trying the nvidia driver  [cannot boot: no initramfs was captured for 6.11.9-arch1-1]
+
+Store: 5 file(s), 35 MiB
+```
+
+Snapper snapshots are read-only, and systemd does not boot well on a read-only root. Catnip boots them with `catnip.overlay=1`, which an initramfs hook turns into an overlay: the snapshot underneath, read-only, and a tmpfs on top, so the system runs normally and every change is gone at reboot. To keep a snapshot, roll back to it:
+
+```bash
+sudo catnipctl rollback 142 --dry-run   # say what would change
+sudo catnipctl rollback 142             # then reboot
+```
+
+On a flat layout (`rootflags=subvol=@`), `@` is kept as `@.pre-rollback-<date>` and replaced by a writable snapshot of 142; an entry that boots the default subvolume gets `snapper rollback` instead. If 142 had another kernel, its kernel and initramfs are copied back onto the ESP, then the snapshots are synced again.
+
+Setting it up by hand until the package arrives in M7 (Arch, mkinitcpio with the busybox `base udev` hooks, ESP at `/boot`):
+
+```bash
+cargo build --release -p catnipctl
+sudo install -Dm0755 target/release/catnipctl /usr/bin/catnipctl
+sudo install -Dm0644 initramfs/mkinitcpio/install/catnip-overlay /etc/initcpio/install/catnip-overlay
+sudo install -Dm0644 initramfs/mkinitcpio/hooks/catnip-overlay /etc/initcpio/hooks/catnip-overlay
+sudo install -Dm0644 packaging/pacman/00-catnip-capture.hook packaging/pacman/95-catnip-sync.hook -t /etc/pacman.d/hooks
+sudo install -Dm0755 packaging/snapper/50-catnip /usr/lib/snapper/plugins/50-catnip
+sudo install -Dm0644 packaging/systemd/catnip-snapshots-sync.service packaging/systemd/catnip-snapshots-sync.path -t /etc/systemd/system
+```
+
+Then add `catnip-overlay` to `HOOKS` in `/etc/mkinitcpio.conf`, after `filesystems`, and rebuild the images and the menu:
+
+```bash
+sudo mkinitcpio -P
+```
+
+```bash
+sudo catnipctl snapshots sync
+```
+
+With the `systemd` hook in `HOOKS`, use `sd-catnip-overlay` instead, and install [catnip-overlay.service](initramfs/systemd/catnip-overlay.service) as `/usr/lib/catnip/catnip-overlay.service`; dracut has [a module](initramfs/dracut/90catnip-overlay) to copy to `/usr/lib/dracut/modules.d/`. `catnipctl snapshots capture` warns when the initramfs it captures has no hook. Snapper snapshots of `/` in `/.snapshots` need no settings; anything else goes in `/etc/catnip/catnipctl.toml`:
+
+```toml
+[snapshots]
+store_max_mb = 1024          # past it, the oldest snapshots leave the menu (it says so)
+
+[[snapshots.group]]
+id = "root"
+provider = "snapper"         # snapper | timeshift | directory
+path = "/.snapshots"
+attach = "@default"          # the entry they belong to: an id, a glob, or @default
+```
+
+A theme styles the list with a `snapshots` widget: by default a card over the dimmed menu, or with `style = "panel"` a panel placed like any widget, with `date_format`, `font`, `color`, `background`, `border`, `padding`, `row.selected` and `row.disabled`.
+
 ## Requirements
 
 - `rustup`. The toolchain and the UEFI targets in `rust-toolchain.toml` install themselves on the first build.
@@ -177,12 +243,14 @@ cargo xtask build --release     # target/xtask/x86_64-release/catnipx64.efi
 cargo xtask build --arch aarch64
 cargo xtask test                # unit tests, no_std builds, QEMU boot tests
 cargo xtask test graphics editor
-                                # only those QEMU tests (menu, safe-mode, graphics, theme, linux, editor)
+                                # only those QEMU tests (menu, safe-mode, graphics, theme, linux, editor, snapshots)
 cargo xtask lint                # rustfmt check + Clippy (host and UEFI targets)
 cargo xtask fuzz --time 60      # fuzz the parsers and the editor, a minute each (needs nightly and cargo-fuzz)
 cargo xtask fonts               # remake the embedded fonts from installed Inter and Noto Sans Mono
 cargo run -p catnipctl -- check --esp /boot
                                 # check catnip.toml, the entries and the theme on an ESP
+sudo cargo run -p catnipctl -- snapshots sync
+                                # capture the kernels, write the snapshot manifest and store
 cargo run -p catnip-preview -- themes/default-grid
                                 # a theme in a window, reloaded on save
 CATNIP_BLESS=1 cargo test -p catnip-preview --test golden
@@ -191,7 +259,7 @@ CATNIP_BLESS=1 cargo test -p catnip-preview --test golden
 
 Without `--config`, `cargo xtask run` writes a `catnip.toml` that turns on the serial log and, with `--kernel`, adds a `linux` entry. The default initramfs is a test one whose `/init` prints the command line and the initrds it received, then powers off. Pass `--initrd PATH` for your own and `--cmdline TEXT` to replace the default `console=tty0 console=ttyS0`.
 
-`cargo xtask test` boots QEMU eight times, with copies of Catnip standing in for Windows, a UKI and a kernel (each reports where it was loaded from and with which options). The menu, graphics and Linux tests have a display adapter, so the menu is in graphics; the safe-mode and editor tests have none, so it is in text:
+`cargo xtask test` boots QEMU nine times, with copies of Catnip standing in for Windows, a UKI and a kernel (each reports where it was loaded from and with which options). The menu, graphics, Linux and snapshots tests have a display adapter, so the menu is in graphics; the safe-mode and editor tests have none, so it is in text:
 
 - **Menu**: a disk with an ESP and an XBOOTLDR partition, at the resolution `display.resolution` names, manual entries (one a sub-entry with a hotkey), BLS entries (a duplicate, one out of tries, one broken), a UKI, Windows and a hidden EFI shell. It checks the order of the menu and the editor on the broken entry: a typo warning, Tab completion, a preset chip, and Ctrl+P to fix its kernel path before booting it. It checks the error dialog for a kernel that is not an EFI image, boots the UKI with an edited command line, throws an edit away, chainloads the XBOOTLDR entry and "Windows" in turn, and shuts down.
 - **Graphics** (the M4 gate), on a release build, at 1920x1080 and at 2560x1600: the first frame must come within 300 ms of Catnip starting, and at 1920x1080 each key's frame within 16 ms (with KVM; under TCG the times are only printed). Screenshots over QMP check the frame's size and background and that Down moves the selection one row.
@@ -199,12 +267,15 @@ Without `--config`, `cargo xtask run` writes a `catnip.toml` that turns on the s
 - **Safe mode**: a `catnip.toml` with a syntax error is reported with its line, and the countdown boots the discovered default.
 - **Linux**: a hidden menu boots the BLS entry picked by a `default` glob without a key press or any graphics; the real kernel's `/init` checks the exact command line (from two `options` lines) and both initrds.
 - **Editor** (the M3 gate): an entry whose `root=PARTUUID=` has a typo gets a warning naming the disk's real root partition; the test fixes the typo in the editor and boots, and the kernel's `/init` checks it received the fixed line.
+- **Snapshots** (the M6 gate, as far as QEMU goes): the built `catnipctl` captures the kernel and initramfs, as the pacman hook does before an update; the "update" then replaces both on the ESP (the same kernel under a bumped version, an initramfs with another marker), and `catnipctl snapshots sync` lists a snapper tree with snapshots from before and after it and one whose kernel was never captured. In the menu, `S` opens the list: the pre/post pair shares a row, the uncaptured snapshot cannot boot, and the snapshot from before the update boots with the old initramfs, its own subvolume and `catnip.overlay=1`.
 
 Every test disk has an empty "Linux root" partition with a fixed PARTUUID, for the editor's partition checks.
 
+The initramfs hooks are tested on the host too (`cargo test -p catnipctl --test initramfs`): `sh` runs them with `mount` and the initramfs' own functions replaced by stubs, and the test checks what they mount where and what they do to the snapshot's `fstab`.
+
 The bundled themes are also checked on the host, frame by frame: `cargo test` draws each at the three preview sizes and compares the result with the PNGs in [crates/catnip-preview/tests/golden](crates/catnip-preview/tests/golden). A change meant to show is accepted by writing them again with `CATNIP_BLESS=1`; a failing run leaves the frame it drew next to the stored one as `*.actual.png`.
 
-`cargo xtask fuzz` runs the fuzz targets in `fuzz/` (TOML, `catnip.toml`, BLS, PE headers, os-release, versions, globs, command-line checks, the editor fed random keys, PNG, QOI and BMP images, TrueType and PSF fonts, and `theme.toml` loaded, laid out and drawn); CI fuzzes them on every change to `catnip-core` or `catnip-ui` and every night.
+`cargo xtask fuzz` runs the fuzz targets in `fuzz/` (TOML, `catnip.toml`, BLS, PE headers, os-release, versions, globs, command-line checks, the editor fed random keys, PNG, QOI and BMP images, TrueType and PSF fonts, `theme.toml` loaded, laid out and drawn, and the snapshot manifest); CI fuzzes them on every change to `catnip-core` or `catnip-ui` and every night.
 
 Under `cargo xtask run`, the serial port is on your terminal: log lines appear there, and keys typed there reach the firmware. Everything else goes after `--`, straight to QEMU, for example `cargo xtask run -- -smp 4`.
 
@@ -246,11 +317,13 @@ sudo efibootmgr --bootnext XXXX
 | `crates/catnip-core` | `no_std`: TOML parser, `catnip.toml`, BLS, PE and os-release readers, discovery, entry model, menu state machine, line editor and command-line checks, log ring buffer |
 | `crates/catnip-ui` | `no_std`: canvas, dirty-rectangle compositor, PNG/QOI/BMP decoding, TrueType and PSF text, the theme loader, widgets and layout, the graphical menu |
 | `crates/catnip-efi` | The UEFI binary, the only crate that talks to the firmware |
-| `crates/catnipctl` | Linux CLI: `check` (snapshots from M6, overrides from M7) |
+| `crates/catnipctl` | Linux CLI: `check`, `snapshots sync \| capture \| list \| gc`, `rollback` (overrides from M7) |
 | `crates/catnip-preview` | Desktop theme previewer, and the golden-image tests |
 | `themes` | The built-in themes, `default-list` and `default-grid` |
 | `xtask` | Build, image, run and test tooling; the font subsetter |
 | `assets` | The embedded fonts (with their licences), logo and icons |
+| `initramfs` | The overlay hooks for read-only snapshots: mkinitcpio (busybox and systemd), dracut |
+| `packaging` | pacman hooks, the snapper plugin and systemd units that keep the snapshot menu in sync |
 | `tests/linux-init.rs` | The test `/init` that the Linux boot test runs |
 | `fuzz` | cargo-fuzz targets for the parsers, with seed inputs |
 | `.github/workflows` | CI: lint, tests with QEMU, fuzzing |

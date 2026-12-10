@@ -1,0 +1,1 @@
+root=UUID=f00d "rootflags=subvol=/@ space" ro catnip.overlay=1 rootflags=noatime

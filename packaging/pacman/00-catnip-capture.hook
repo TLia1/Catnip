@@ -1,0 +1,15 @@
+# Before a kernel or initramfs generator changes, while /boot still matches
+# the system snapper's pre snapshot will hold: copy the installed kernel and
+# initramfs into Catnip's store. Runs before snap-pac's pre snapshot.
+[Trigger]
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/initcpio/*
+Target = usr/lib/dracut/*
+
+[Action]
+Description = Capturing the installed kernels for Catnip's snapshots...
+When = PreTransaction
+Exec = /usr/bin/catnipctl snapshots capture --quiet

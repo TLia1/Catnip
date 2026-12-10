@@ -7,9 +7,11 @@
 //! On a GOP display the menu is drawn in the theme `display.theme` names,
 //! from `\EFI\catnip\themes` or built in; without one, as text.
 //! `e` opens the command-line editor on a Linux entry or a UKI; Enter there
-//! boots the edited entry once. The boot paths: Linux through its EFI stub
-//! with a command line and LoadFile2 initrds, UKIs and any other EFI
-//! application by chainloading. A failed boot shows an error dialog and
+//! boots the edited entry once. `s` or Tab opens the snapshots
+//! `snapshots.toml` attaches to the selected entry; Enter boots one with
+//! the kernel and initrds kept for it in the store. The boot paths: Linux
+//! through its EFI stub with a command line and LoadFile2 initrds, UKIs and
+//! any other EFI application by chainloading. A failed boot shows an error dialog and
 //! returns to the menu.
 //!
 //! On the host this crate compiles to a stub, so workspace-wide `cargo test`
@@ -64,7 +66,8 @@ mod app {
     use catnip_core::discover::{self, Context};
     use catnip_core::editor::{self, Field};
     use catnip_core::entry::{EfiPath, Entry, EntryKind};
-    use catnip_core::menu::{self, EditorEvent, Menu, Redraw, Start, Update};
+    use catnip_core::menu::{self, EditorEvent, Menu, Redraw, SnapshotEvent, Start, Update};
+    use catnip_core::present;
     use log::{info, warn};
     use uefi::proto::loaded_image::LoadedImage;
     use uefi::runtime::{self, VariableVendor};
@@ -210,8 +213,7 @@ mod app {
                 }
             };
 
-            let entry = menu.boot_entry(index);
-            let edited = entry != menu.entries()[index];
+            let menu::Boot { entry, edited } = menu.boot_entry(index);
             if edited {
                 info!("booting {} ({}), edited: {}", entry.id, entry.title, summary(&entry));
             } else {
@@ -361,6 +363,31 @@ mod app {
             }
             None => {}
         }
+        match update.snapshots {
+            Some(SnapshotEvent::Opened) => {
+                if let Some(list) = menu.snapshot_list() {
+                    info!("snapshots of {id}: {} in {} rows", list.parent.snapshots.len(), list.rows.len());
+                    logger::test_event(&format!("snapshots id={id} rows={}", list.rows.len()));
+                }
+                snapshot_event(menu);
+            }
+            Some(SnapshotEvent::Moved) => snapshot_event(menu),
+            Some(SnapshotEvent::Closed) => logger::test_event("snapshots-closed"),
+            None => {}
+        }
+    }
+
+    /// `snapshot id=snap-root-142 bootable=yes`, for the tests.
+    fn snapshot_event(menu: &Menu) {
+        let Some(list) = menu.snapshot_list() else { return };
+        let snapshot = list.snapshot();
+        info!("snapshot {}", present::describe_snapshot(snapshot));
+        logger::test_event(&format!(
+            "snapshot id={} bootable={} readonly={}",
+            snapshot.id(),
+            if snapshot.bootable() { "yes" } else { "no" },
+            if snapshot.readonly { "yes" } else { "no" }
+        ));
     }
 
     /// `editor-warnings 1: …`, after each change, for the tests.

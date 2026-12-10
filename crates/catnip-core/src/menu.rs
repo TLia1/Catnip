@@ -5,10 +5,10 @@
 //! It never draws and never touches the firmware, so all of its behaviour is
 //! tested on the host.
 //!
-//! The views so far: the menu, the command-line editor, the log, the list
-//! of problems found in the configuration and entries, and the error dialog
-//! shown when a boot fails. The snapshot list and the other states from the
-//! design arrive with their milestones.
+//! The views so far: the menu, the snapshot list of an entry, the
+//! command-line editor, the log, the list of problems found in the
+//! configuration and entries, and the error dialog shown when a boot
+//! fails. The password prompt arrives with M8.
 
 use alloc::format;
 use alloc::string::String;
@@ -21,6 +21,7 @@ use crate::entry::{Entry, EntryKind};
 use crate::guid::Guid;
 pub use crate::key::Key;
 use crate::key::{Action, Bindings};
+use crate::snapshot::{self, Snapshot};
 
 /// What the error dialog says. The firmware layer fills it in when a boot
 /// fails, with the EFI status and the path.
@@ -34,6 +35,8 @@ pub struct ErrorReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum View {
     Menu,
+    /// The snapshots of an entry; [`Menu::snapshot_list`] has its state.
+    Snapshots,
     /// The command-line editor; [`Menu::editor`] has its state.
     Editor,
     Log,
@@ -52,6 +55,8 @@ pub struct Redraw {
     pub countdown: bool,
     /// The editor's lines, chips, warnings and message.
     pub editor: bool,
+    /// The snapshot list's rows or its selection.
+    pub snapshots: bool,
 }
 
 /// What happened in the editor, for the log and the test events.
@@ -62,6 +67,15 @@ pub enum EditorEvent {
     Edited,
     /// Esc: the edits are gone.
     Cancelled,
+}
+
+/// What happened in the snapshot list, for the log and the test events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotEvent {
+    Opened,
+    /// Another snapshot is selected.
+    Moved,
+    Closed,
 }
 
 /// Where each arrow key moves the selection from one entry, as the
@@ -80,11 +94,20 @@ pub struct Neighbours {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Update {
     pub redraw: Redraw,
-    /// Boot the entry at this index: get it with [`Menu::boot_entry`],
-    /// which has the editor's changes when the editor booted it. If booting
-    /// fails, report it with [`Menu::boot_failed`].
+    /// Boot the entry at this index, or, from the snapshot list, one of
+    /// its snapshots: get what to boot with [`Menu::boot_entry`]. If
+    /// booting fails, report it with [`Menu::boot_failed`].
     pub boot: Option<usize>,
     pub editor: Option<EditorEvent>,
+    pub snapshots: Option<SnapshotEvent>,
+}
+
+/// What [`Menu::boot_entry`] hands over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Boot {
+    pub entry: Entry,
+    /// The command-line editor changed it.
+    pub edited: bool,
 }
 
 /// The command-line editor's settings.
@@ -144,8 +167,17 @@ pub struct Menu {
     /// The open editor; kept after it boots, so that if booting fails the
     /// edits are still there the next time `e` is pressed on that entry.
     editor: Option<Editor>,
-    /// The edited entry the editor just asked to boot, with its index.
-    edited: Option<(usize, Entry)>,
+    /// What the editor or the snapshot list just asked to boot, for the
+    /// entry index in [`Update::boot`]: a snapshot's entry, or an edited
+    /// copy; and whether it was edited.
+    pending: Option<(usize, Entry, bool)>,
+    /// The open snapshot list.
+    snapshots: Option<SnapshotState>,
+    /// Rows the snapshot list shows at once, for Page Up and Page Down.
+    snapshot_page: usize,
+    /// The snapshot (of the selected entry) the editor is open on, if it
+    /// was opened from the snapshot list.
+    editor_snapshot: Option<usize>,
     /// PARTUUIDs of the partitions the firmware sees, for the editor's
     /// `root=PARTUUID=` check.
     partitions: Option<Vec<Guid>>,
@@ -211,7 +243,10 @@ impl Menu {
             problem_scroll: Scroll::default(),
             editor_options: options.editor,
             editor: None,
-            edited: None,
+            pending: None,
+            snapshots: None,
+            snapshot_page: 10,
+            editor_snapshot: None,
             partitions: None,
         }
     }
@@ -261,21 +296,47 @@ impl Menu {
         self.partitions = Some(partitions);
     }
 
-    /// Whether `e` opens the editor on the selected entry.
+    /// Whether `e` opens the editor: on the selected entry, or in the
+    /// snapshot list on the selected snapshot.
     #[must_use]
     pub fn can_edit(&self) -> bool {
-        self.editor_options.enabled
-            && self.selected_entry().is_some_and(|e| matches!(e.kind, EntryKind::Linux { .. } | EntryKind::Uki { .. }))
+        if !self.editor_options.enabled {
+            return false;
+        }
+        if self.view == View::Snapshots {
+            return self.snapshot_list().is_some_and(|list| list.snapshot().bootable());
+        }
+        self.selected_entry().is_some_and(|e| matches!(e.kind, EntryKind::Linux { .. } | EntryKind::Uki { .. }))
     }
 
-    /// The entry to boot for an [`Update::boot`] of `index`: the editor's
-    /// edited copy if the editor asked for this boot, else the entry as
-    /// configured. An edit is used once.
-    pub fn boot_entry(&mut self, index: usize) -> Entry {
-        match self.edited.take() {
-            Some((edited, entry)) if edited == index => entry,
-            _ => self.entries[index].clone(),
+    /// Whether the snapshots key opens a list on the selected entry.
+    #[must_use]
+    pub fn has_snapshots(&self) -> bool {
+        self.selected_entry().is_some_and(|e| !e.snapshots.is_empty())
+    }
+
+    /// What to boot for an [`Update::boot`] of `index`: the snapshot or the
+    /// edited copy the snapshot list or the editor asked for, else the
+    /// entry as configured. Either is used once.
+    pub fn boot_entry(&mut self, index: usize) -> Boot {
+        match self.pending.take() {
+            Some((pending, entry, edited)) if pending == index => Boot { entry, edited },
+            _ => Boot { entry: self.entries[index].clone(), edited: false },
         }
+    }
+
+    /// The open snapshot list.
+    #[must_use]
+    pub fn snapshot_list(&self) -> Option<SnapshotList<'_>> {
+        let state = self.snapshots.as_ref().filter(|_| self.view == View::Snapshots)?;
+        let parent = self.entries.get(state.entry)?;
+        Some(SnapshotList { parent, rows: &state.rows, row: state.row, second: state.second })
+    }
+
+    /// Tells the snapshot list how many rows it shows at once, for Page
+    /// Up and Page Down.
+    pub fn set_snapshots_page(&mut self, rows: usize) {
+        self.snapshot_page = rows.max(1);
     }
 
     #[must_use]
@@ -353,7 +414,7 @@ impl Menu {
 
     /// Advances the countdown by `elapsed_ms` of timer ticks.
     pub fn on_tick(&mut self, elapsed_ms: u64) -> Update {
-        self.edited = None;
+        self.pending = None;
         let mut update = Update::default();
         let Some(left) = self.countdown_ms else { return update };
         let before = self.countdown_secs();
@@ -373,8 +434,9 @@ impl Menu {
     }
 
     pub fn on_key(&mut self, key: Key) -> Update {
-        // Only the key that boots from the editor may boot its edit.
-        self.edited = None;
+        // Only the key that boots from the editor or the snapshot list may
+        // boot what they chose.
+        self.pending = None;
         let mut update = Update::default();
         // Any key stops the countdown, whichever view it lands in.
         if self.countdown_ms.take().is_some() {
@@ -382,6 +444,7 @@ impl Menu {
         }
         match self.view {
             View::Menu => self.menu_key(key, &mut update),
+            View::Snapshots => self.snapshots_key(key, &mut update),
             View::Editor => self.editor_key(key, &mut update),
             View::Log => {
                 if self.closes(key, Action::Log) {
@@ -413,6 +476,7 @@ impl Menu {
     /// the OS. Any key goes back to the menu.
     pub fn boot_failed(&mut self, report: ErrorReport) -> Update {
         self.countdown_ms = None;
+        self.snapshots = None;
         self.view = View::Error(report);
         Update { redraw: Redraw { all: true, ..Redraw::default() }, ..Update::default() }
     }
@@ -441,7 +505,13 @@ impl Menu {
             Key::Escape => {}
             _ => match self.bindings.action(key) {
                 Some(Action::Boot) if !self.entries.is_empty() => update.boot = Some(self.selected),
-                Some(Action::Edit) => self.open_editor(update),
+                Some(Action::Edit) => self.open_editor(None, update),
+                Some(Action::Snapshots) if self.has_snapshots() => {
+                    let rows = snapshot::rows(&self.entries[self.selected].snapshots);
+                    self.snapshots = Some(SnapshotState { entry: self.selected, rows, row: 0, second: false });
+                    self.open(View::Snapshots, update);
+                    update.snapshots = Some(SnapshotEvent::Opened);
+                }
                 Some(Action::Log) => {
                     self.log.offset = 0;
                     self.open(View::Log, update);
@@ -461,13 +531,71 @@ impl Menu {
         }
     }
 
-    /// Opens the editor on the selected entry, if it has a command line to
-    /// edit, with the edits from a boot that failed if there were some.
-    fn open_editor(&mut self, update: &mut Update) {
+    /// The snapshot list's keys: the arrows choose a row (and Left and
+    /// Right the `pre` or `post` of a pair), Enter boots, `e` edits, Esc
+    /// or the snapshots key goes back to the menu.
+    fn snapshots_key(&mut self, key: Key, update: &mut Update) {
+        let Some(state) = &mut self.snapshots else {
+            self.open(View::Menu, update);
+            return;
+        };
+        let last = state.rows.len().saturating_sub(1);
+        let before = (state.row, state.second);
+        match key {
+            Key::Up => state.row = state.row.saturating_sub(1),
+            Key::Down => state.row = (state.row + 1).min(last),
+            Key::PageUp => state.row = state.row.saturating_sub(self.snapshot_page),
+            Key::PageDown => state.row = (state.row + self.snapshot_page).min(last),
+            Key::Home => state.row = 0,
+            Key::End => state.row = last,
+            Key::Left => state.second = false,
+            Key::Right => state.second = state.rows.get(state.row).is_some_and(|r| r.second.is_some()),
+            Key::Escape | Key::Char('q' | 'Q') => self.close_snapshots(update),
+            _ => match self.bindings.action(key) {
+                Some(Action::Snapshots) => self.close_snapshots(update),
+                Some(Action::Boot) => {
+                    let (entry, index) = (state.entry, state.target());
+                    let snapshot = &self.entries[entry].snapshots[index];
+                    if snapshot.bootable() {
+                        self.pending = Some((entry, snapshot.entry(&self.entries[entry]), false));
+                        update.boot = Some(entry);
+                    }
+                }
+                Some(Action::Edit) => {
+                    let index = state.target();
+                    self.open_editor(Some(index), update);
+                }
+                _ => {}
+            },
+        }
+        if let Some(state) = &mut self.snapshots {
+            // A row without a `post` has only the one target.
+            if state.rows.get(state.row).is_some_and(|r| r.second.is_none()) {
+                state.second = false;
+            }
+            if self.view == View::Snapshots && (state.row, state.second) != before {
+                update.redraw.snapshots = true;
+                update.snapshots = Some(SnapshotEvent::Moved);
+            }
+        }
+    }
+
+    fn close_snapshots(&mut self, update: &mut Update) {
+        self.snapshots = None;
+        self.open(View::Menu, update);
+        update.snapshots = Some(SnapshotEvent::Closed);
+    }
+
+    /// Opens the editor on the selected entry, or on its snapshot
+    /// `snapshot`, if it has a command line to edit, with the edits from a
+    /// boot that failed if there were some.
+    fn open_editor(&mut self, snapshot: Option<usize>, update: &mut Update) {
         if !self.can_edit() {
             return;
         }
-        let entry = &self.entries[self.selected];
+        let parent = &self.entries[self.selected];
+        let target = snapshot.and_then(|i| parent.snapshots.get(i)).map(|s| s.entry(parent));
+        let entry = target.as_ref().unwrap_or(parent);
         if let EntryKind::Uki { embedded_cmdline, .. } = &entry.kind
             && self.editor_options.secure_boot
         {
@@ -483,12 +611,13 @@ impl Menu {
             return;
         }
         self.editor = match self.editor.take() {
-            Some(mut kept) if kept.index() == self.selected => {
+            Some(mut kept) if kept.index() == self.selected && self.editor_snapshot == snapshot => {
                 kept.reopen();
                 Some(kept)
             }
             _ => Editor::open(self.selected, entry, &self.editor_options.presets, self.partitions.clone()),
         };
+        self.editor_snapshot = snapshot;
         if self.editor.is_some() {
             self.open(View::Editor, update);
             update.editor = Some(EditorEvent::Opened);
@@ -509,15 +638,23 @@ impl Menu {
             }
             Outcome::Cancel => {
                 self.editor = None;
-                self.open(View::Menu, update);
+                // Back where it was opened from.
+                let back = if self.snapshots.is_some() { View::Snapshots } else { View::Menu };
+                self.open(back, update);
                 update.editor = Some(EditorEvent::Cancelled);
             }
             Outcome::Boot => {
                 let index = editor.index();
-                self.edited = Some((index, editor.apply(&self.entries[index])));
+                let parent = &self.entries[index];
+                let original = match self.editor_snapshot.and_then(|i| parent.snapshots.get(i)) {
+                    Some(snapshot) => snapshot.entry(parent),
+                    None => parent.clone(),
+                };
+                self.pending = Some((index, editor.apply(&original), true));
                 // Nothing to redraw: booting clears the screen, and a
                 // failure opens the error dialog, then the menu.
                 self.view = View::Menu;
+                self.snapshots = None;
                 update.boot = Some(index);
             }
         }
@@ -539,6 +676,46 @@ impl Menu {
             update.redraw.selection = Some((old, index));
             self.selected = index;
         }
+    }
+}
+
+/// The open snapshot list's state.
+#[derive(Debug, Clone)]
+struct SnapshotState {
+    /// The entry whose snapshots these are.
+    entry: usize,
+    rows: Vec<snapshot::Row>,
+    row: usize,
+    /// On a `pre`/`post` row, the `post` is chosen.
+    second: bool,
+}
+
+impl SnapshotState {
+    /// The chosen snapshot, an index into the entry's snapshots.
+    fn target(&self) -> usize {
+        self.rows.get(self.row).map_or(0, |r| r.target(self.second))
+    }
+}
+
+/// The snapshot list, as the UIs draw it.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotList<'a> {
+    /// The entry whose snapshots these are.
+    pub parent: &'a Entry,
+    /// Newest first; a `pre`/`post` pair shares a row.
+    pub rows: &'a [snapshot::Row],
+    /// The selected row.
+    pub row: usize,
+    /// On a pair, the `post` is chosen rather than the `pre`.
+    pub second: bool,
+}
+
+impl<'a> SnapshotList<'a> {
+    /// The chosen snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> &'a Snapshot {
+        let index = self.rows.get(self.row).map_or(0, |r| r.target(self.second));
+        &self.parent.snapshots[index]
     }
 }
 
@@ -928,8 +1105,11 @@ mod tests {
         assert_eq!(update.boot, Some(0));
         assert_eq!(menu.view(), &View::Menu);
         assert!(menu.editor().is_none());
-        assert_eq!(cmdline(&menu.boot_entry(0)), "root=x rww");
-        assert_eq!(cmdline(&menu.boot_entry(0)), "root=x rw", "an edit boots once");
+        let boot = menu.boot_entry(0);
+        assert!(boot.edited);
+        assert_eq!(cmdline(&boot.entry), "root=x rww");
+        let boot = menu.boot_entry(0);
+        assert_eq!((cmdline(&boot.entry), boot.edited), ("root=x rw", false), "an edit boots once");
     }
 
     #[test]
@@ -943,7 +1123,7 @@ mod tests {
         assert_eq!(menu.view(), &View::Menu);
         // Enter on the menu boots the entry as configured.
         assert_eq!(menu.on_key(Key::Enter).boot, Some(0));
-        assert_eq!(cmdline(&menu.boot_entry(0)), "root=x rw");
+        assert_eq!(cmdline(&menu.boot_entry(0).entry), "root=x rw");
         // The editor comes back with the edit, until Esc throws it away.
         menu.on_key(Key::Char('e'));
         assert_eq!(editor_text(&menu), "root=x rwq");
@@ -952,6 +1132,129 @@ mod tests {
         let update = menu.on_key(Key::Escape);
         assert_eq!(update.editor, Some(EditorEvent::Cancelled));
         assert!(update.redraw.all);
+        assert_eq!(menu.view(), &View::Menu);
+        menu.on_key(Key::Char('e'));
+        assert_eq!(editor_text(&menu), "root=x rw");
+    }
+
+    /// Arch with a pre/post pair and a snapshot whose store files are gone.
+    fn with_snapshots() -> Menu {
+        let manifest = r#"
+[[group]]
+id = "root"
+[[snapshot]]
+group = "root"
+number = 11
+kind = "pre"
+title = "pacman -Syu"
+date = "2026-12-08T21:14:00Z"
+kernel = "/s/k1"
+options = "root=x rootflags=subvol=/@snapshots/11/snapshot catnip.overlay=1"
+readonly = true
+[[snapshot]]
+group = "root"
+number = 12
+kind = "post"
+pre = 11
+date = "2026-12-08T21:15:00Z"
+kernel = "/s/k2"
+options = "root=x rootflags=subvol=/@snapshots/12/snapshot"
+[[snapshot]]
+group = "root"
+number = 10
+date = "2026-12-07T10:00:00Z"
+unavailable = "no initramfs"
+"#;
+        let manifest = crate::snapshot::parse(manifest, "m").unwrap().manifest;
+        let mut entries = vec![linux("arch", "root=x rw"), os("windows")];
+        crate::snapshot::attach(&mut entries, &manifest, &[], Some(0), |_| false, &mut Vec::new());
+        Menu::new(entries, Options { default: Some(0), timeout_ms: Some(5000), ..Options::default() })
+    }
+
+    fn chosen(menu: &Menu) -> u64 {
+        menu.snapshot_list().unwrap().snapshot().number
+    }
+
+    #[test]
+    fn the_snapshot_list_boots_in_two_keys() {
+        let mut menu = with_snapshots();
+        assert!(menu.has_snapshots());
+        let update = menu.on_key(Key::Char('s'));
+        assert_eq!((update.snapshots, update.redraw.all), (Some(SnapshotEvent::Opened), true));
+        assert_eq!(menu.view(), &View::Snapshots);
+        assert_eq!(menu.countdown_secs(), None, "the first key stopped the countdown");
+        let list = menu.snapshot_list().unwrap();
+        assert_eq!(list.parent.id.as_str(), "arch");
+        assert_eq!(list.rows.len(), 2, "the pair shares a row");
+        assert_eq!(chosen(&menu), 11, "the pre of the newest pair");
+        let update = menu.on_key(Key::Enter);
+        assert_eq!(update.boot, Some(0));
+        let boot = menu.boot_entry(0);
+        assert!(!boot.edited);
+        assert_eq!(boot.entry.id.as_str(), "snap-root-11");
+        assert_eq!(cmdline(&boot.entry), "root=x rootflags=subvol=/@snapshots/11/snapshot catnip.overlay=1");
+        // Used once: the entry itself next time.
+        assert_eq!(menu.boot_entry(0).entry.id.as_str(), "arch");
+    }
+
+    #[test]
+    fn moving_in_the_snapshot_list() {
+        let mut menu = with_snapshots();
+        menu.on_key(Key::Tab);
+        let update = menu.on_key(Key::Right);
+        assert_eq!(
+            (update.snapshots, update.redraw.snapshots, update.redraw.all),
+            (Some(SnapshotEvent::Moved), true, false)
+        );
+        assert_eq!(chosen(&menu), 12, "Right picks the post");
+        assert_eq!(menu.on_key(Key::Right).snapshots, None, "nothing further right");
+        menu.on_key(Key::Down);
+        assert_eq!(chosen(&menu), 10, "a single row has one target");
+        assert!(!menu.snapshot_list().unwrap().second);
+        assert_eq!(menu.on_key(Key::Down).snapshots, None, "the last row");
+        // It cannot boot: Enter does nothing, and there is nothing to edit.
+        assert_eq!(menu.on_key(Key::Enter).boot, None);
+        assert!(!menu.can_edit());
+        assert_eq!(menu.on_key(Key::Char('e')).editor, None);
+        menu.on_key(Key::Home);
+        assert_eq!(chosen(&menu), 11);
+        // Esc, or the snapshots key again, goes back.
+        let update = menu.on_key(Key::Escape);
+        assert_eq!((update.snapshots, update.redraw.all), (Some(SnapshotEvent::Closed), true));
+        assert_eq!(menu.view(), &View::Menu);
+        menu.on_key(Key::Char('s'));
+        menu.on_key(Key::Char('S'));
+        assert_eq!(menu.view(), &View::Menu);
+        // An entry without snapshots: the key does nothing.
+        menu.on_key(Key::Down);
+        assert!(!menu.has_snapshots());
+        assert_eq!(menu.on_key(Key::Char('s')).snapshots, None);
+        assert_eq!(menu.view(), &View::Menu);
+    }
+
+    #[test]
+    fn a_snapshot_can_be_edited() {
+        let mut menu = with_snapshots();
+        menu.on_key(Key::Char('s'));
+        menu.on_key(Key::Right);
+        assert!(menu.can_edit());
+        assert_eq!(menu.on_key(Key::Char('e')).editor, Some(EditorEvent::Opened));
+        assert_eq!(editor_text(&menu), "root=x rootflags=subvol=/@snapshots/12/snapshot");
+        // Esc goes back to the list, where it was.
+        menu.on_key(Key::Escape);
+        assert_eq!(menu.view(), &View::Snapshots);
+        assert_eq!(chosen(&menu), 12);
+        menu.on_key(Key::Char('e'));
+        menu.on_key(Key::Char('1'));
+        let update = menu.on_key(Key::Enter);
+        assert_eq!(update.boot, Some(0));
+        let boot = menu.boot_entry(0);
+        assert!(boot.edited);
+        assert_eq!(boot.entry.id.as_str(), "snap-root-12");
+        assert_eq!(cmdline(&boot.entry), "root=x rootflags=subvol=/@snapshots/12/snapshot1");
+        // After a failed boot, the menu: the editor on the entry is the entry's own.
+        menu.boot_failed(ErrorReport { title: "Boot failed".into(), lines: Vec::new() });
+        menu.on_key(Key::Char('x'));
         assert_eq!(menu.view(), &View::Menu);
         menu.on_key(Key::Char('e'));
         assert_eq!(editor_text(&menu), "root=x rw");

@@ -254,7 +254,15 @@ pub fn menu(entries: &[Entry], default: Option<usize>) -> String {
         let mark = if Some(index) == default { '*' } else { ' ' };
         let target = target(entry);
         let bad = if entry.is_bad() { "  [no tries left]" } else { "" };
-        let line = format!("{mark} {:id_width$}  {:title_width$}  {target}{bad}", id(entry), title(entry));
+        let snapshots = match entry.snapshots.len() {
+            0 => String::new(),
+            n => {
+                let cannot = entry.snapshots.iter().filter(|s| !s.bootable()).count();
+                let cannot = if cannot > 0 { format!(", {cannot} cannot boot") } else { String::new() };
+                format!("  [{n} snapshot{}{cannot}]", if n == 1 { "" } else { "s" })
+            }
+        };
+        let line = format!("{mark} {:id_width$}  {:title_width$}  {target}{bad}{snapshots}", id(entry), title(entry));
         let _ = writeln!(out, "{}", line.trim_end());
     }
     if entries.is_empty() {
@@ -424,6 +432,32 @@ mod tests {
         let (ok, out) = check(&esp);
         assert!(ok, "{out}");
         assert!(out.contains("Theme: default-grid (\"Default grid\", built in)"), "{out}");
+    }
+
+    #[test]
+    fn reports_snapshots() {
+        let manifest = "version = 1\n[[group]]\nid = \"root\"\nattach = \"arch\"\n\
+                        [[snapshot]]\ngroup = \"root\"\nnumber = 2\nkernel = \"/EFI/catnip/store/k\"\noptions = \"\"\n\
+                        [[snapshot]]\ngroup = \"root\"\nnumber = 1\nkernl = \"x\"\noptions = \"\"\n";
+        let esp = TempEsp::new(
+            "snapshots",
+            &[
+                ("EFI/catnip/catnip.toml", "[[entry]]\nid = \"arch\"\ntitle = \"Arch\"\nkernel = \"/vmlinuz-linux\"\n"),
+                ("vmlinuz-linux", "k"),
+                ("EFI/catnip/store/k", "k"),
+                ("EFI/catnip/snapshots.toml", manifest),
+            ],
+        );
+        let (ok, out) = check(&esp);
+        let root = esp.0.display();
+        assert!(ok, "{out}");
+        assert!(
+            out.contains(&format!(
+                "{root}/EFI/catnip/snapshots.toml:13:1: warning: unknown key `snapshot.kernl`; did you mean `kernel`?"
+            )),
+            "{out}"
+        );
+        assert!(out.contains("\\vmlinuz-linux  [2 snapshots, 1 cannot boot]"), "{out}");
     }
 
     #[test]
