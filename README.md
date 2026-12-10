@@ -82,7 +82,7 @@ console=ttyS0 quiet root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00f rw
 | Ctrl+R | Revert every field to the original |
 | Tab | Complete a parameter name; where several fit, list them; otherwise move to the preset chips |
 | Space, on the chips | Add or remove that parameter |
-| F2 | Also edit the kernel path and the initrd list (Linux entries only) |
+| F2 or Ctrl+P | Also edit the kernel path and the initrd list (Linux entries only) |
 | ↑ ↓ | Move between rows and fields |
 | Enter or F10 | Boot once with the edits |
 | Esc | Back to the menu |
@@ -97,7 +97,7 @@ presets = ["nomodeset", "systemd.unit=rescue.target", "systemd.unit=emergency.ta
 
 Not yet: Ctrl+S (saving an edit for later boots) arrives with the overrides in M7, and `mode = "password"` with the lockdown in M8; until then `password` disables the editor. Under Secure Boot a UKI ignores any command line it is given, so there `E` on a UKI explains that and shows the line it embeds.
 
-Over a serial console (`cargo xtask run --headless`), Ctrl+letter arrives as control codes and works, but most terminals' Home, End, F10 and Ctrl+arrow sequences do not reach the firmware: use Ctrl+A, Ctrl+E and Enter.
+Over a serial console (`cargo xtask run --headless`), Ctrl+letter arrives as control codes and always works, but whether the firmware decodes a terminal's Home, End, F-key and Ctrl+arrow sequences depends on the firmware: use Ctrl+A, Ctrl+E, Ctrl+P and Enter.
 
 ## Requirements
 
@@ -128,7 +128,7 @@ Without `--config`, `cargo xtask run` writes a `catnip.toml` that turns on the s
 
 `cargo xtask test` boots QEMU four times, with copies of Catnip standing in for Windows, a UKI and a kernel (each reports where it was loaded from and with which options):
 
-- **Menu**: a disk with an ESP and an XBOOTLDR partition, manual entries (one a sub-entry with a hotkey), BLS entries (a duplicate, one out of tries, one broken), a UKI, Windows and a hidden EFI shell. It checks the order of the menu and the editor on the broken entry: a typo warning, Tab completion, a preset chip, and F2 to fix its kernel path before booting it. It checks the error dialog for a kernel that is not an EFI image, boots the UKI with an edited command line, throws an edit away, chainloads the XBOOTLDR entry and "Windows" in turn, and shuts down.
+- **Menu**: a disk with an ESP and an XBOOTLDR partition, manual entries (one a sub-entry with a hotkey), BLS entries (a duplicate, one out of tries, one broken), a UKI, Windows and a hidden EFI shell. It checks the order of the menu and the editor on the broken entry: a typo warning, Tab completion, a preset chip, and Ctrl+P to fix its kernel path before booting it. It checks the error dialog for a kernel that is not an EFI image, boots the UKI with an edited command line, throws an edit away, chainloads the XBOOTLDR entry and "Windows" in turn, and shuts down.
 - **Safe mode**: a `catnip.toml` with a syntax error is reported with its line, and the countdown boots the discovered default.
 - **Linux**: a hidden menu boots the BLS entry picked by a `default` glob without a key press; the real kernel's `/init` checks the exact command line (from two `options` lines) and both initrds.
 - **Editor** (the M3 gate): an entry whose `root=PARTUUID=` has a typo gets a warning naming the disk's real root partition; the test fixes the typo in the editor and boots, and the kernel's `/init` checks it received the fixed line.

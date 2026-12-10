@@ -14,7 +14,7 @@
 //!   (one deduplicated, one out of tries, one broken), a UKI, an entry on an
 //!   XBOOTLDR partition, Windows, a hidden EFI shell. In the editor, the
 //!   broken entry gets a typo flagged and undone, a name completed with
-//!   Tab, a preset chip, and its kernel path fixed behind F2, then boots: a
+//!   Tab, a preset chip, and its kernel path fixed behind Ctrl+P, then boots: a
 //!   Catnip comes up with the edited options. There, a kernel that is not
 //!   an EFI image fails to load and shows the error dialog; then the UKI
 //!   (with an edited command line), the XBOOTLDR entry (after an edit
@@ -54,12 +54,15 @@ const DOWN: &[u8] = b"\x1b[B";
 const UP: &[u8] = b"\x1b[A";
 const LEFT: &[u8] = b"\x1b[D";
 const RIGHT: &[u8] = b"\x1b[C";
-const F2: &[u8] = b"\x1bOQ";
 const ESC: &[u8] = b"\x1b";
 const ENTER: &[u8] = b"\r";
 const TAB: &[u8] = b"\t";
 const BACKSPACE: &[u8] = b"\x08";
 /// Ctrl and a letter arrive as control codes.
+/// Ctrl+P, the editor's other key for F2: OVMF builds decode F2's escape
+/// sequence differently (some split `ESC O Q` into three keys), while a
+/// control code reads the same everywhere.
+const CTRL_P: &[u8] = b"\x10";
 const CTRL_U: &[u8] = b"\x15";
 const CTRL_W: &[u8] = b"\x17";
 
@@ -183,9 +186,10 @@ fn menu_test(efi: &Path) -> Result<()> {
     vm.send(RIGHT)?;
     vm.send(b" ")?; // systemd.unit=rescue.target
     vm.expect("CATNIP:EVENT key Space", STEP_TIMEOUT)?;
-    // F2 shows the paths; from the chips, Up three times reaches the kernel.
-    vm.send(F2)?;
-    vm.expect("CATNIP:EVENT key F2", STEP_TIMEOUT)?;
+    // Ctrl+P (F2) shows the paths; from the chips, Up three times reaches
+    // the kernel.
+    vm.send(CTRL_P)?;
+    vm.expect("CATNIP:EVENT key Ctrl+P", STEP_TIMEOUT)?;
     for _ in 0..3 {
         vm.send(UP)?;
     }

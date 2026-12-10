@@ -443,7 +443,9 @@ impl Editor {
                 self.message = Some(NO_SAVE.into());
                 return STAY;
             }
-            Key::Function(2) => {
+            // Ctrl+P too: serial terminals send F2 in ways not every
+            // firmware decodes, but a control code always gets through.
+            Key::Function(2) | Key::Ctrl('p') => {
                 if !self.linux {
                     self.message = Some(UKI_PATHS.into());
                     return STAY;
@@ -844,6 +846,7 @@ mod tests {
                 Key::Ctrl('r'),
                 Key::Ctrl('s'),
                 Key::Function(2),
+                Key::Ctrl('p'),
                 Key::Char(' '),
                 Key::Char('='),
                 Key::Char('"'),
@@ -1095,10 +1098,10 @@ mod tests {
         press(&mut e, &[Key::Up, Key::Ctrl('u')]);
         assert_eq!(e.handle(Key::Enter), STAY);
         assert_eq!(e.message(), Some("The kernel path is empty."));
-        // Ctrl+R reverts every field; F2 again hides the paths.
+        // Ctrl+R reverts every field; Ctrl+P, like F2, hides the paths.
         press(&mut e, &[Key::Ctrl('r')]);
         assert!(!e.is_modified());
-        e.handle(Key::Function(2));
+        e.handle(Key::Ctrl('p'));
         assert!(!e.advanced());
         assert_eq!(e.focus(), Field::Cmdline);
     }
