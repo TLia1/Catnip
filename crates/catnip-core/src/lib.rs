@@ -6,15 +6,21 @@
 //!
 //! Planned contents (see `docs/DESIGN.md`): the TOML subset and BLS parsers,
 //! the entry model and discovery, the snapshot manifest, the menu state
-//! machine, the line editor and the `Platform` trait. M0 ships only the log
-//! ring buffer that every later milestone logs into.
+//! machine, the line editor and the `Platform` trait. As of M1 it holds the
+//! entry model, the menu state machine, the log ring buffer, and M1's
+//! command-line file.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+pub mod cmdline;
+pub mod entry;
+pub mod initrd;
 pub mod logring;
+pub mod menu;
+pub mod text;
 
 /// Catnip's version, shown in the UI and the log.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,249 @@
+//! Booting an entry (DESIGN.md, Booting an entry).
+//!
+//! Catnip never implements an OS boot protocol itself: every kind ends in
+//! `LoadImage` + `StartImage`, and the kernel's EFI stub, a UKI or Windows
+//! Boot Manager does the rest. If `StartImage` returns, the boot failed, and
+//! [`boot`] returns a [`Failure`] for the error dialog.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use catnip_core::entry::{EfiPath, Entry, EntryKind, VolumeRef};
+use catnip_core::menu::ErrorReport;
+use log::{info, warn};
+use uefi::boot::{self, LoadImageSource};
+use uefi::proto::console::text::Color;
+use uefi::proto::loaded_image::LoadedImage;
+use uefi::runtime::{self, ResetType, VariableAttributes, VariableVendor};
+use uefi::{CStr16, CString16, Handle, Status, cstr16};
+
+use crate::initrd::Initrd;
+use crate::volume::{self, FileError};
+use crate::{clock, screen};
+
+/// Watchdog code for `SetWatchdogTimer`; 0x0000–0xFFFF are the firmware's.
+const WATCHDOG_CODE: u64 = 0x1_0000;
+/// Re-armed before `StartImage`, so an OS that hangs before
+/// `ExitBootServices` resets the machine instead of freezing it.
+const WATCHDOG_SECS: usize = 300;
+
+/// Size limits, checked before allocating (DESIGN.md, Hygiene).
+const MAX_KERNEL: usize = 256 << 20;
+const MAX_INITRD: usize = 1 << 30;
+const MAX_EFI_APP: usize = 128 << 20;
+
+/// `EFI_OS_INDICATIONS_BOOT_TO_FW_UI` in `OsIndications`.
+const BOOT_TO_FW_UI: u64 = 0x1;
+
+/// Why a boot attempt came back.
+#[derive(Debug)]
+pub struct Failure {
+    pub summary: String,
+    pub status: Status,
+}
+
+impl Failure {
+    fn new(summary: String, status: Status) -> Self {
+        Self { summary, status }
+    }
+
+    fn file(what: &str, path: &EfiPath, error: &FileError) -> Self {
+        Self::new(format!("Could not read the {what} {path}: {error}."), error.status())
+    }
+
+    /// The error dialog for this failure.
+    pub fn report(&self, entry: &Entry) -> ErrorReport {
+        ErrorReport {
+            title: format!("Could not boot {}", entry.title),
+            lines: vec![self.summary.clone(), String::new(), format!("EFI status: {}", self.status)],
+        }
+    }
+}
+
+/// Disables the watchdog the firmware armed before starting Catnip, while
+/// the menu waits for the user.
+pub fn disarm_watchdog() {
+    if let Err(e) = boot::set_watchdog_timer(0, WATCHDOG_CODE, None) {
+        warn!("could not disable the watchdog: {e}");
+    }
+}
+
+/// Boots `entry`. Returns only if that failed.
+pub fn boot(entry: &Entry) -> Failure {
+    match &entry.kind {
+        EntryKind::Linux { volume, kernel, initrds, cmdline } => linux(volume, kernel, initrds, cmdline),
+        EntryKind::Efi { volume, path, args } => efi_app(volume, path, args.as_deref()),
+        EntryKind::FirmwareSetup => firmware_setup(),
+        EntryKind::Reboot => reset(ResetType::COLD),
+        EntryKind::Shutdown => reset(ResetType::SHUTDOWN),
+    }
+}
+
+/// A Linux kernel through its EFI stub: the command line in `LoadOptions`,
+/// the initrds over LoadFile2. Initrds are read from the kernel's volume,
+/// as the Boot Loader Specification requires, and before anything is loaded,
+/// so that a missing file is reported here rather than as a kernel panic.
+fn linux(volume: &VolumeRef, kernel: &EfiPath, initrds: &[EfiPath], cmdline: &str) -> Failure {
+    let volume = match volume::resolve(volume, kernel) {
+        Ok(handle) => handle,
+        Err(e) => return Failure::file("kernel", kernel, &e),
+    };
+    let mut initrd = Vec::new();
+    for path in initrds {
+        match volume::read_into(volume, path, MAX_INITRD, &mut initrd) {
+            Ok(size) => info!("initrd {path}: {size} bytes"),
+            Err(e) => return Failure::file("initrd", path, &e),
+        }
+        catnip_core::initrd::pad(&mut initrd);
+    }
+    let options = match load_options(cmdline) {
+        Ok(options) => options,
+        Err(failure) => return failure,
+    };
+    let image = match load(volume, kernel, MAX_KERNEL, "kernel") {
+        Ok(image) => image,
+        Err(failure) => return failure,
+    };
+    if let Some(options) = &options
+        && let Err(failure) = set_load_options(image, options)
+    {
+        let _ = boot::unload_image(image);
+        return failure;
+    }
+    let initrd = if initrd.is_empty() {
+        None
+    } else {
+        match Initrd::install(initrd) {
+            Ok(initrd) => Some(initrd),
+            Err(status) => {
+                let _ = boot::unload_image(image);
+                return Failure::new("Could not hand the initrd to the kernel (LoadFile2).".into(), status);
+            }
+        }
+    };
+    info!("starting {kernel} with command line: {cmdline}");
+    let failure = start(image, kernel);
+    drop(initrd);
+    failure
+}
+
+/// Any other EFI application: Windows Boot Manager, another loader, a tool.
+fn efi_app(volume: &VolumeRef, path: &EfiPath, args: Option<&str>) -> Failure {
+    let volume = match volume::resolve(volume, path) {
+        Ok(handle) => handle,
+        Err(e) => return Failure::file("EFI application", path, &e),
+    };
+    let options = match load_options(args.unwrap_or_default()) {
+        Ok(options) => options,
+        Err(failure) => return failure,
+    };
+    let image = match load(volume, path, MAX_EFI_APP, "EFI application") {
+        Ok(image) => image,
+        Err(failure) => return failure,
+    };
+    if let Some(options) = &options
+        && let Err(failure) = set_load_options(image, options)
+    {
+        let _ = boot::unload_image(image);
+        return failure;
+    }
+    info!("starting {path}");
+    start(image, path)
+}
+
+/// Reads an image into memory and loads it from there. Reading it ourselves
+/// gives a precise error for a missing or oversized file (and, from M8, the
+/// bytes to measure); the device path tells the image where it came from.
+fn load(volume: Handle, path: &EfiPath, max: usize, what: &str) -> Result<Handle, Failure> {
+    let mut data = Vec::new();
+    volume::read_into(volume, path, max, &mut data).map_err(|e| Failure::file(what, path, &e))?;
+    let device_path = volume::file_device_path(volume, path).map_err(|e| Failure::file(what, path, &e))?;
+    let source = LoadImageSource::FromBuffer { buffer: &data, file_path: Some(&device_path) };
+    // LoadImage copies the image, so `data` can go once it returns. Under
+    // Secure Boot, this is where the firmware checks the signature.
+    boot::load_image(boot::image_handle(), source)
+        .map_err(|e| Failure::new(format!("The firmware refused to load {path}."), e.status()))
+}
+
+/// A command line as the NUL-terminated UCS-2 string `LoadOptions` carries,
+/// or `None` for an empty one.
+fn load_options(text: &str) -> Result<Option<CString16>, Failure> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    CString16::try_from(text).map(Some).map_err(|_| {
+        Failure::new(
+            "The command line holds characters UEFI cannot pass (NUL or outside UCS-2).".into(),
+            Status::INVALID_PARAMETER,
+        )
+    })
+}
+
+/// Points the loaded image's `LoadOptions` at `options`, which must outlive
+/// the image's start.
+fn set_load_options(image: Handle, options: &CStr16) -> Result<(), Failure> {
+    let failed = |e: uefi::Error| Failure::new("Could not set the image's load options.".into(), e.status());
+    let mut loaded = boot::open_protocol_exclusive::<LoadedImage>(image).map_err(failed)?;
+    let size = u32::try_from(options.num_bytes())
+        .map_err(|_| Failure::new("The command line is too long.".into(), Status::BAD_BUFFER_SIZE))?;
+    // SAFETY: `options` lives until after `start` returns (the callers hold
+    // it across that call), and the image only reads it while it runs.
+    unsafe { loaded.set_load_options(options.as_ptr().cast(), size) };
+    Ok(())
+}
+
+/// Hands over to the image. Comes back only if it failed or exited.
+fn start(image: Handle, path: &EfiPath) -> Failure {
+    info!("handing over at {} us", clock::now_us());
+    // Leave a clean screen to whatever runs next.
+    screen::with(|out| {
+        let _ = out.set_color(Color::LightGray, Color::Black);
+        let _ = out.clear();
+    });
+    if let Err(e) = boot::set_watchdog_timer(WATCHDOG_SECS, WATCHDOG_CODE, None) {
+        warn!("could not arm the watchdog: {e}");
+    }
+    let result = boot::start_image(image);
+    disarm_watchdog();
+    // An application that exited was unloaded by the firmware already, and
+    // this fails harmlessly; one that never started is still loaded.
+    let _ = boot::unload_image(image);
+    match result {
+        Ok(()) => Failure::new(format!("{path} exited without booting anything."), Status::ABORTED),
+        Err(e) => Failure::new(format!("{path} returned an error."), e.status()),
+    }
+}
+
+/// Whether the firmware can reboot into its setup screen on request.
+pub fn firmware_setup_supported() -> bool {
+    read_u64(cstr16!("OsIndicationsSupported")).is_some_and(|bits| bits & BOOT_TO_FW_UI != 0)
+}
+
+fn firmware_setup() -> Failure {
+    let bits = read_u64(cstr16!("OsIndications")).unwrap_or(0) | BOOT_TO_FW_UI;
+    let attributes =
+        VariableAttributes::NON_VOLATILE | VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
+    if let Err(e) = runtime::set_variable(
+        cstr16!("OsIndications"),
+        &VariableVendor::GLOBAL_VARIABLE,
+        attributes,
+        &bits.to_le_bytes(),
+    ) {
+        return Failure::new("Could not ask the firmware to open its setup screen.".into(), e.status());
+    }
+    reset(ResetType::COLD)
+}
+
+fn reset(kind: ResetType) -> Failure {
+    runtime::reset(kind, Status::SUCCESS, None);
+    // Only reached if the firmware ignores ResetSystem.
+    Failure::new("The firmware ignored the reset request.".into(), Status::UNSUPPORTED)
+}
+
+fn read_u64(name: &CStr16) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    let (data, _) = runtime::get_variable(name, &VariableVendor::GLOBAL_VARIABLE, &mut buf).ok()?;
+    Some(u64::from_le_bytes(data.try_into().ok()?))
+}

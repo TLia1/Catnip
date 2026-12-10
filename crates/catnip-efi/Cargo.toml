@@ -20,6 +20,8 @@ bench = false
 catnip-core.workspace = true
 log.workspace = true
 uefi = { version = "0.42.0", default-features = false, features = ["alloc", "global_allocator"] }
+# Raw protocol layouts for the protocols Catnip implements itself (LoadFile2).
+uefi-raw = "0.18.0"
 
 [lints]
 workspace = true

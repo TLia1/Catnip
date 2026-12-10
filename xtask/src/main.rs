@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo xtask build [--release] [--arch x86_64|aarch64]
-//! cargo xtask run   [--release] [--headless] [-- <extra qemu args>]
+//! cargo xtask run   [--release] [--headless] [--kernel PATH [--initrd PATH] [--cmdline TEXT]] [-- <extra qemu args>]
 //! cargo xtask test  [--no-qemu]
 //! cargo xtask lint
 //! ```
@@ -10,7 +10,9 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod cpio;
 mod image;
+mod linux;
 mod qemu;
 mod test;
 
@@ -31,7 +33,7 @@ enum Cli {
     /// on this terminal through the emulated serial port. Keys typed here
     /// reach the firmware too.
     Run(RunArgs),
-    /// Host unit tests, a no_std build of the portable crates, and a QEMU boot smoke test.
+    /// Host unit tests, a no_std build of the portable crates, and QEMU boot tests.
     Test(TestArgs),
     /// rustfmt check and Clippy (warnings denied) for the host and the UEFI target.
     Lint,
@@ -53,6 +55,19 @@ struct RunArgs {
     /// No QEMU window: serial on this terminal only.
     #[arg(long)]
     headless: bool,
+    /// A Linux kernel to put on the ESP as /vmlinuz-linux, which the
+    /// built-in "Arch Linux" entry boots. Try /usr/lib/modules/$(uname -r)/vmlinuz.
+    #[arg(long)]
+    kernel: Option<PathBuf>,
+    /// The initramfs for --kernel, put on the ESP as /initramfs-linux.img.
+    /// By default, a test initramfs that prints the command line and the
+    /// initrds it received, then powers off.
+    #[arg(long, requires = "kernel")]
+    initrd: Option<PathBuf>,
+    /// The kernel command line for --kernel, written to /EFI/catnip/cmdline
+    /// [default: console=tty0 console=ttyS0].
+    #[arg(long, requires = "kernel")]
+    cmdline: Option<String>,
     /// Extra arguments passed to QEMU as-is (after `--`).
     #[arg(last = true)]
     qemu_args: Vec<String>,
@@ -60,7 +75,7 @@ struct RunArgs {
 
 #[derive(Debug, Args)]
 struct TestArgs {
-    /// Skip the QEMU smoke test.
+    /// Skip the QEMU boot tests.
     #[arg(long)]
     no_qemu: bool,
 }
@@ -123,7 +138,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cli::Run(args) => {
             let efi = build::build(&args.build)?;
-            let disk = image::write_disk_image(&efi, args.build.arch)?;
+            let mut files = image::catnip_files(&efi, args.build.arch)?;
+            if let Some(kernel) = &args.kernel {
+                let out = out_dir(&args.build)?;
+                let cmdline = args.cmdline.as_deref().unwrap_or("console=tty0 console=ttyS0");
+                files.extend(linux::esp_files(kernel, args.initrd.as_deref(), cmdline, &out)?);
+            }
+            let disk = image::write_disk_image(&efi, "disk.img", &files)?;
             let display = if args.headless { qemu::Display::Headless } else { qemu::Display::default_for_session() };
             let status = qemu::Qemu::new(args.build.arch, &disk, display)?
                 .extra_args(&args.qemu_args)

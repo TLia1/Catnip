@@ -1,7 +1,8 @@
 //! A GPT disk image holding one FAT32 EFI System Partition, built without
 //! root, loop devices or mtools.
 //!
-//! ESP contents:
+//! ESP contents, plus whatever the caller adds (a kernel, initrds, the
+//! command-line file):
 //!
 //! ```text
 //! /EFI/BOOT/BOOTX64.EFI       the removable-media path, so OVMF boots it with empty NVRAM
@@ -36,20 +37,28 @@ const DISK_GUID: Uuid = uuid!("ca7c0de0-0000-4000-8000-000000000d15");
 pub const ESP_PARTUUID: Uuid = uuid!("ca7c0de0-0000-4000-8000-000000000e5b");
 const ESP_VOLUME_ID: u32 = 0xCA70_0E5B;
 
-/// Writes `disk.img` next to `efi` and returns its path.
-pub fn write_disk_image(efi: &Path, arch: Arch) -> Result<PathBuf> {
+/// One file for the ESP: its path from the root, with `/`, and its contents.
+pub type EspFile = (String, Vec<u8>);
+
+/// Catnip at the removable-media path and at its installed path.
+pub fn catnip_files(efi: &Path, arch: Arch) -> Result<Vec<EspFile>> {
     let bytes = std::fs::read(efi).with_context(|| format!("reading {}", efi.display()))?;
-    let path = efi.with_file_name("disk.img");
-    let files = [
-        (format!("EFI/BOOT/{}", arch.removable_name()), bytes.as_slice()),
-        (format!("EFI/catnip/{}", arch.efi_name()), bytes.as_slice()),
-    ];
-    write_image(&path, &files).with_context(|| format!("writing disk image {}", path.display()))?;
-    eprintln!("xtask: wrote {} (GPT, {} MiB FAT32 ESP)", path.display(), ESP_SIZE / MIB);
+    Ok(vec![
+        (format!("EFI/BOOT/{}", arch.removable_name()), bytes.clone()),
+        (format!("EFI/catnip/{}", arch.efi_name()), bytes),
+    ])
+}
+
+/// Writes a disk image named `name` next to `efi` holding `files`, and
+/// returns its path.
+pub fn write_disk_image(efi: &Path, name: &str, files: &[EspFile]) -> Result<PathBuf> {
+    let path = efi.with_file_name(name);
+    write_image(&path, files).with_context(|| format!("writing disk image {}", path.display()))?;
+    eprintln!("xtask: wrote {} (GPT, {} MiB FAT32 ESP, {} files)", path.display(), ESP_SIZE / MIB, files.len());
     Ok(path)
 }
 
-fn write_image(path: &Path, files: &[(String, &[u8])]) -> Result<()> {
+fn write_image(path: &Path, files: &[EspFile]) -> Result<()> {
     let mut disk = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
     disk.set_len(DISK_SIZE)?;
 

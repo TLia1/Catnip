@@ -5,10 +5,12 @@
 //! `catnip.toml` decides. Test events (`CATNIP:EVENT …`) go to serial only.
 
 use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::fmt::Write;
 
 use catnip_core::logring::{DEFAULT_CAPACITY, LogLine, LogRing};
-use log::{LevelFilter, Log, Metadata, Record};
+use log::{Level, LevelFilter, Log, Metadata, Record};
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
 use uefi::proto::console::serial::Serial;
 
@@ -53,6 +55,12 @@ pub fn test_event(what: &str) {
 /// fresh one in that case, so serial readers see one record per line.
 fn line_break_after_console() -> &'static str {
     if crate::screen::take_dirty() { "\r\n" } else { "" }
+}
+
+/// A copy of the lines in the ring, formatted as on serial, for the log
+/// viewer. Empty if the logger is busy (which only a panic mid-log causes).
+pub fn lines() -> Vec<(Level, String)> {
+    STATE.try_lock().map_or_else(Vec::new, |state| state.ring.lines().map(|l| (l.level, l.to_string())).collect())
 }
 
 /// Writes `text` to serial without going through the ring. For the panic

@@ -65,7 +65,7 @@ impl Qemu {
             );
         }
         let (code, vars_template) = find_ovmf()?;
-        let vars = disk.with_file_name("OVMF_VARS.fd");
+        let vars = disk.with_extension("vars.fd");
         std::fs::copy(&vars_template, &vars)
             .with_context(|| format!("copying {} to {}", vars_template.display(), vars.display()))?;
         Ok(Self { code, vars, disk: disk.to_owned(), display, extra: Vec::new() })

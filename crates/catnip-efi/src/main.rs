@@ -1,10 +1,10 @@
 //! `catnipx64.efi`: the only crate that talks to the firmware.
 //!
-//! M0 brings the plumbing every later milestone stands on: a monotonic clock,
-//! a logger that keeps every line in memory and mirrors it to the serial port,
-//! a panic handler that reports on screen and serial, and a first screen
-//! drawn through the firmware text console. There is no menu yet; the program
-//! shows what it found, counts down and powers the machine off.
+//! M1 boots things: a text menu of hard-coded entries (the Arch kernels on
+//! the ESP, Windows Boot Manager, firmware setup, reboot, shutdown), a
+//! countdown to the default, and the boot paths: Linux through its EFI stub
+//! with a command line and LoadFile2 initrds, and chainloading any other EFI
+//! application. A failed boot shows an error dialog and returns to the menu.
 //!
 //! On the host this crate compiles to a stub, so workspace-wide `cargo test`
 //! and `cargo clippy` keep working. Build the real thing with
@@ -16,7 +16,15 @@
 extern crate alloc;
 
 #[cfg(target_os = "uefi")]
+mod boot;
+#[cfg(target_os = "uefi")]
 mod clock;
+#[cfg(target_os = "uefi")]
+mod entries;
+#[cfg(target_os = "uefi")]
+mod initrd;
+#[cfg(target_os = "uefi")]
+mod input;
 #[cfg(target_os = "uefi")]
 mod logger;
 #[cfg(target_os = "uefi")]
@@ -25,6 +33,10 @@ mod panic;
 mod screen;
 #[cfg(target_os = "uefi")]
 mod sync;
+#[cfg(target_os = "uefi")]
+mod tui;
+#[cfg(target_os = "uefi")]
+mod volume;
 
 #[cfg(not(target_os = "uefi"))]
 fn main() -> std::process::ExitCode {
@@ -34,72 +46,104 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "uefi")]
 mod app {
-    use core::time::Duration;
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
 
+    use catnip_core::menu::{self, Menu, Update};
     use log::{info, warn};
-    use uefi::boot::{self, EventType, TimerTrigger, Tpl};
-    use uefi::proto::console::text::Key;
-    use uefi::runtime::{self, ResetType, VariableVendor};
+    use uefi::boot;
+    use uefi::proto::loaded_image::LoadedImage;
+    use uefi::runtime::{self, VariableVendor};
     use uefi::{Status, cstr16, system};
 
-    use crate::{clock, logger, screen};
+    use crate::input::{Event, Events, TICK};
+    use crate::tui::Tui;
+    use crate::{boot as boot_paths, clock, entries, logger, volume};
 
-    /// How long the M0 screen stays up before Catnip powers off by itself, so
-    /// that a headless run always ends.
-    const COUNTDOWN: Duration = Duration::from_secs(30);
-
-    /// Watchdog code for `SetWatchdogTimer`; 0x0000–0xFFFF are the firmware's.
-    const WATCHDOG_CODE: u64 = 0x1_0000;
+    /// How long the menu waits before booting the default entry. M2 makes
+    /// it `boot.timeout` in `catnip.toml`.
+    const TIMEOUT_MS: u64 = 5_000;
 
     #[uefi::entry]
     fn efi_main() -> Status {
         clock::init();
         logger::init();
         info!("Catnip {} starting", catnip_core::VERSION);
-
         // UEFI arms a 5-minute watchdog before starting us. Disable it while
-        // we wait for the user; it is re-armed just before StartImage (M1).
-        if let Err(e) = boot::set_watchdog_timer(0, WATCHDOG_CODE, None) {
-            warn!("could not disable the watchdog: {e}");
-        }
+        // we wait for the user; it is re-armed just before StartImage.
+        boot_paths::disarm_watchdog();
 
-        let facts = Facts::collect();
-        info!("firmware: {} rev {:#x}, UEFI {}", system::firmware_vendor(), facts.fw_revision, facts.uefi);
-        info!("secure boot: {}", facts.secure_boot);
+        let image = own_image();
+        info!("loaded from {}", image.path);
+        if let Some(options) = &image.options {
+            info!("load options: {options}");
+        }
+        info!(
+            "firmware: {} rev {:#x}, UEFI {}",
+            system::firmware_vendor(),
+            system::firmware_revision(),
+            system::uefi_revision()
+        );
+        info!("secure boot: {}", secure_boot_state());
         info!("serial log: {}", if logger::has_serial() { "on" } else { "no serial port found" });
         info!("clock: {} ticks/us", clock::ticks_per_us());
 
-        screen::show_banner(&facts, COUNTDOWN.as_secs());
-        info!("first screen drawn at {} us", clock::now_us());
-        logger::test_event("ready");
+        let entries = entries::discover();
+        let default = menu::default_entry(&entries);
+        let mut menu = Menu::new(entries, default, Some(TIMEOUT_MS));
+        let ids: Vec<&str> = menu.entries().iter().map(|e| e.id.as_str()).collect();
+        let default_id = menu.default_entry().map_or("none", |e| e.id.as_str());
+        logger::test_event(&format!("ready image={} entries={} default={default_id}", image.path, ids.join(",")));
 
-        match wait_for_key(COUNTDOWN) {
-            Some(key) => info!("key pressed: {key:?}"),
-            None => info!("countdown elapsed"),
+        let mut tui = Tui::new();
+        let mut events = Events::new();
+        tui.draw(&mut menu, menu::Redraw { all: true, ..Default::default() });
+        info!("menu drawn at {} us", clock::now_us());
+
+        loop {
+            let update = match events.wait() {
+                Event::Key(key) => menu.on_key(key),
+                Event::Tick => menu.on_tick(TICK.as_millis() as u64),
+            };
+            apply(&mut tui, &mut menu, update);
+            let Some(index) = update.boot else { continue };
+
+            let entry = menu.entries()[index].clone();
+            info!("booting {} ({})", entry.id, entry.title);
+            logger::test_event(&format!("boot id={}", entry.id));
+            events.pause();
+            let failure = boot_paths::boot(&entry);
+            events.resume();
+            warn!("booting {} failed: {} ({})", entry.id, failure.summary, failure.status);
+            logger::test_event(&format!("boot-failed id={} status={}", entry.id, failure.status));
+            let update = menu.boot_failed(failure.report(&entry));
+            apply(&mut tui, &mut menu, update);
         }
-
-        info!("powering off");
-        logger::test_event("poweroff");
-        runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None);
-        // Only reached if the firmware ignores ResetSystem.
-        Status::ABORTED
     }
 
-    /// What the first screen reports about the machine.
-    pub struct Facts {
-        pub fw_revision: u32,
-        pub uefi: uefi::table::Revision,
-        pub secure_boot: &'static str,
+    fn apply(tui: &mut Tui, menu: &mut Menu, update: Update) {
+        tui.draw(menu, update.redraw);
+        if update.redraw.selection.is_some()
+            && let Some(entry) = menu.selected_entry()
+        {
+            logger::test_event(&format!("select id={}", entry.id));
+        }
     }
 
-    impl Facts {
-        fn collect() -> Self {
-            Self {
-                fw_revision: system::firmware_revision(),
-                uefi: system::uefi_revision(),
-                secure_boot: secure_boot_state(),
-            }
-        }
+    /// Where Catnip was loaded from and what it was passed, for the log.
+    struct OwnImage {
+        path: String,
+        options: Option<String>,
+    }
+
+    fn own_image() -> OwnImage {
+        let Ok(image) = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()) else {
+            return OwnImage { path: "?".into(), options: None };
+        };
+        let path = image.file_path().and_then(volume::file_path_text).unwrap_or_else(|| "?".into());
+        let options = image.load_options_as_cstr16().ok().map(|s| format!("{s}")).filter(|s| !s.trim().is_empty());
+        OwnImage { path, options }
     }
 
     fn secure_boot_state() -> &'static str {
@@ -110,65 +154,5 @@ mod app {
             Err(e) if e.status() == Status::NOT_FOUND => "unsupported",
             Err(_) => "unknown",
         }
-    }
-
-    /// Waits for a key press, redrawing the countdown once a second.
-    /// Returns `None` when the countdown runs out (or the timer cannot be
-    /// created, in which case there is nothing sensible left to wait for).
-    fn wait_for_key(timeout: Duration) -> Option<Key> {
-        let key_event = match system::with_stdin(|input| input.wait_for_key_event()) {
-            Ok(event) => event,
-            Err(e) => {
-                warn!("no keyboard event: {e}");
-                return None;
-            }
-        };
-        // SAFETY: a plain TIMER event with no notification function, so there
-        // is no callback that could run after boot services end.
-        let tick = match unsafe { boot::create_event(EventType::TIMER, Tpl::APPLICATION, None, None) } {
-            Ok(event) => event,
-            Err(e) => {
-                warn!("no timer event: {e}");
-                return None;
-            }
-        };
-        if let Err(e) = boot::set_timer(&tick, TimerTrigger::Periodic(Duration::from_secs(1))) {
-            warn!("could not start the countdown timer: {e}");
-            let _ = boot::close_event(tick);
-            return None;
-        }
-
-        // WaitForEvent takes the events by value in an array, while we still
-        // need `tick` afterwards to close it.
-        // SAFETY: the copy is only used by the loop below, before `tick` is closed.
-        let tick_copy = unsafe { tick.unsafe_clone() };
-        let events = [key_event, tick_copy];
-        let mut remaining = timeout.as_secs();
-        let pressed = loop {
-            match boot::wait_for_event(&events) {
-                Ok(0) => match system::with_stdin(|input| input.read_key()) {
-                    Ok(Some(key)) => break Some(key),
-                    // The event fired but the key was already consumed.
-                    Ok(None) => continue,
-                    Err(e) => {
-                        warn!("reading the key failed: {e}");
-                        break None;
-                    }
-                },
-                Ok(_) => {
-                    remaining = remaining.saturating_sub(1);
-                    if remaining == 0 {
-                        break None;
-                    }
-                    screen::update_countdown(remaining);
-                }
-                Err(e) => {
-                    warn!("WaitForEvent failed: {}", e.status());
-                    break None;
-                }
-            }
-        };
-        let _ = boot::close_event(tick);
-        pressed
     }
 }
