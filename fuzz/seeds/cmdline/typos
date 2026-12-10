@@ -1,0 +1,1 @@
+BOOT_IMAGE=/vmlinuz-linux root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00f rw nomodset quiet quiet systemd.unit=resuce.target init="/bin/sh -c" -- single

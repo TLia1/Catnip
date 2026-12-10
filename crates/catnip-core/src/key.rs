@@ -1,6 +1,7 @@
 //! Keys and key bindings (DESIGN.md, Input and the event loop, Default
 //! keys). Every action can be rebound in `[keys]`; the arrows, Home, End,
-//! Page Up/Down and Esc always do what they do.
+//! Page Up/Down and Esc always do what they do. The Ctrl combinations are
+//! the command-line editor's and cannot be bound.
 
 use alloc::format;
 use alloc::string::String;
@@ -25,6 +26,14 @@ pub enum Key {
     Backspace,
     Delete,
     Char(char),
+    /// Ctrl and a letter, `'a'` to `'z'`. Firmware without
+    /// `SimpleTextInputEx`, and serial terminals, report these as the
+    /// control codes 0x01–0x1A; [`Key::from_char`] maps those here too.
+    Ctrl(char),
+    /// Ctrl+←: one parameter left, in the editor.
+    CtrlLeft,
+    /// Ctrl+→: one parameter right, in the editor.
+    CtrlRight,
     /// F1 to F12.
     Function(u8),
     /// A key Catnip has no use for (Insert, Pause, multimedia keys…).
@@ -54,6 +63,23 @@ const NAMES: &[(&str, Key)] = &[
 ];
 
 impl Key {
+    /// The key a firmware character stands for. Serial terminals send Enter
+    /// as CR or LF and Backspace as BS or DEL; the other control codes are
+    /// Ctrl and a letter (0x01 is Ctrl+A). Characters no key makes, such as
+    /// NUL or the remaining C0 and C1 controls, are [`Key::Other`].
+    #[must_use]
+    pub fn from_char(c: char) -> Self {
+        match c {
+            '\r' | '\n' => Self::Enter,
+            '\t' => Self::Tab,
+            '\u{8}' | '\u{7f}' => Self::Backspace,
+            '\u{1b}' => Self::Escape,
+            '\u{1}'..='\u{1a}' => Self::Ctrl(char::from(b'a' + (c as u8 - 1))),
+            c if c.is_control() => Self::Other,
+            c => Self::Char(c),
+        }
+    }
+
     /// A key as `catnip.toml` names it: one character (`"e"`), a name
     /// (`"Tab"`, `"Space"`, `"PageDown"`), or `"F1"` to `"F12"`. Names
     /// ignore case.
@@ -80,6 +106,9 @@ impl Key {
             Self::Char(' ') => "Space".into(),
             Self::Char(c) => c.to_uppercase().collect(),
             Self::Function(n) => format!("F{n}"),
+            Self::Ctrl(c) => format!("Ctrl+{}", c.to_ascii_uppercase()),
+            Self::CtrlLeft => "Ctrl+Left".into(),
+            Self::CtrlRight => "Ctrl+Right".into(),
             Self::Escape => "Esc".into(),
             Self::Other => "?".into(),
             key => NAMES.iter().find(|&&(_, k)| k == key).map_or("?", |(n, _)| n).into(),
@@ -119,7 +148,7 @@ impl Key {
 pub enum Action {
     /// Boot the selected entry.
     Boot,
-    /// Edit the command line (M3).
+    /// Edit the command line.
     Edit,
     /// Open the selected entry's snapshots (M6).
     Snapshots,
@@ -231,6 +260,28 @@ mod tests {
             assert!(Key::parse(&key.name()).is_some_and(|k| k.matches(key)), "{key:?}");
         }
         assert_eq!(Key::Char('l').name(), "L");
+    }
+
+    #[test]
+    fn firmware_characters() {
+        assert_eq!(Key::from_char('\r'), Key::Enter);
+        assert_eq!(Key::from_char('\n'), Key::Enter);
+        assert_eq!(Key::from_char('\t'), Key::Tab);
+        assert_eq!(Key::from_char('\u{8}'), Key::Backspace);
+        assert_eq!(Key::from_char('\u{7f}'), Key::Backspace);
+        assert_eq!(Key::from_char('\u{1b}'), Key::Escape);
+        assert_eq!(Key::from_char('\u{1}'), Key::Ctrl('a'));
+        assert_eq!(Key::from_char('\u{13}'), Key::Ctrl('s'));
+        assert_eq!(Key::from_char('\u{1a}'), Key::Ctrl('z'));
+        assert_eq!(Key::from_char('\0'), Key::Other);
+        assert_eq!(Key::from_char('\u{9b}'), Key::Other);
+        assert_eq!(Key::from_char('e'), Key::Char('e'));
+        assert_eq!(Key::from_char(' '), Key::Char(' '));
+        assert_eq!(Key::Ctrl('s').name(), "Ctrl+S");
+        assert_eq!(Key::CtrlLeft.name(), "Ctrl+Left");
+        // Ctrl keys are not letters: Ctrl+E never triggers `e`.
+        assert!(!Key::Char('e').matches(Key::Ctrl('e')));
+        assert_eq!(Bindings::default().action(Key::Ctrl('e')), None);
     }
 
     #[test]

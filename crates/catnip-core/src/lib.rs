@@ -6,9 +6,9 @@
 //!
 //! Planned contents (see `docs/DESIGN.md`): the TOML subset and BLS parsers,
 //! the entry model and discovery, the snapshot manifest, the menu state
-//! machine, the line editor and the `Platform` trait. As of M1 it holds the
-//! entry model, the menu state machine, the log ring buffer, and M1's
-//! command-line file.
+//! machine, the line editor and the `Platform` trait. As of M3 it holds all
+//! of these but the snapshot manifest and the `Platform` trait, whose file
+//! half is [`discover::Storage`].
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -16,9 +16,11 @@
 extern crate alloc;
 
 pub mod bls;
+pub mod cmdline;
 pub mod config;
 pub mod diag;
 pub mod discover;
+pub mod editor;
 pub mod entry;
 pub mod glob;
 pub mod guid;
@@ -27,6 +29,7 @@ pub mod key;
 pub mod logring;
 pub mod menu;
 pub mod osrel;
+pub mod params;
 pub mod pe;
 pub mod text;
 pub mod toml;

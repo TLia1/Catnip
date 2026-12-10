@@ -179,6 +179,8 @@ impl Default for Editor {
 pub enum EditorMode {
     Enabled,
     Disabled,
+    /// Ask for a password first (M8). Until then the editor stays
+    /// disabled, never open.
     Password,
 }
 
@@ -553,13 +555,28 @@ impl Reader {
         let modes =
             [("enabled", EditorMode::Enabled), ("disabled", EditorMode::Disabled), ("password", EditorMode::Password)];
         self.choice(t, P, "mode", &modes, &mut editor.mode);
+        if editor.mode == EditorMode::Password
+            && let Some(mode) = t.get("mode")
+        {
+            self.warning(
+                mode.pos,
+                "editor.mode: \"password\" is not available yet, so the editor stays disabled".into(),
+            );
+        }
         if let Some(presets) = self.strings(t, P, "presets") {
             editor.presets = Vec::new();
             for (preset, pos) in presets {
-                if preset.trim().is_empty() {
+                let preset = preset.trim();
+                let chars: Vec<char> = preset.chars().collect();
+                if preset.is_empty() {
                     self.error(pos, "editor.presets: a preset cannot be empty".into());
+                } else if crate::cmdline::tokens(&chars).len() > 1 {
+                    self.error(
+                        pos,
+                        format!("editor.presets: `{preset}` is more than one parameter; give each its own preset"),
+                    );
                 } else {
-                    editor.presets.push(preset.trim().into());
+                    editor.presets.push(preset.into());
                 }
             }
         }
@@ -1272,6 +1289,23 @@ parent = "child"
         assert_eq!(problems("entry = [1]"), ["catnip.toml:1:10: entry: expected a table, found an integer"]);
         let config = load_ok("entry = [{ id = \"x\", efi = \"/x.efi\" }]");
         assert_eq!(config.entries.len(), 1);
+    }
+
+    #[test]
+    fn editor_settings() {
+        let config = load_ok("[editor]\nmode = \"disabled\"\npresets = [\" quiet \", \"single\"]\n");
+        assert_eq!(config.editor.mode, EditorMode::Disabled);
+        assert_eq!(config.editor.presets, ["quiet", "single"]);
+        assert_eq!(
+            problems("[editor]\nmode = \"password\"\npresets = [\"\", \"a b\", \"x=\\\"a b\\\"\"]\n"),
+            [
+                "catnip.toml:2:8: editor.mode: \"password\" is not available yet, so the editor stays disabled",
+                "catnip.toml:3:12: editor.presets: a preset cannot be empty",
+                "catnip.toml:3:16: editor.presets: `a b` is more than one parameter; give each its own preset",
+            ]
+        );
+        let loaded = load("[editor]\npresets = [\"x=\\\"a b\\\"\"]\n");
+        assert_eq!(loaded.config.editor.presets, ["x=\"a b\""], "quoted spaces are one parameter");
     }
 
     #[test]

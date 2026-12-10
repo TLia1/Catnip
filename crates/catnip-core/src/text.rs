@@ -59,6 +59,32 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+/// Like [`edit_distance`], but swapping two neighbouring characters counts
+/// as one edit (the optimal string alignment distance): `quite` is one
+/// edit from `quiet`. Typos in typed text are mostly of these four kinds.
+#[must_use]
+pub fn typo_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    // Three rows: two back, one back, and the one being filled.
+    let mut before: Vec<usize> = Vec::new();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut row = Vec::with_capacity(b.len() + 1);
+        row.push(i);
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (previous[j] + 1).min(row[j - 1] + 1).min(previous[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(before[j - 2] + 1);
+            }
+            row.push(best);
+        }
+        before = core::mem::replace(&mut previous, row);
+    }
+    previous[b.len()]
+}
+
 /// The candidate closest to `word`, if one is close enough to be a likely
 /// typo: within two edits, and fewer edits than `word` has characters.
 #[must_use]
@@ -109,6 +135,22 @@ mod tests {
         assert_eq!(edit_distance("kitten", "sitting"), 3);
         assert_eq!(edit_distance("", "abc"), 3);
         assert_eq!(edit_distance("é", "e"), 1);
+    }
+
+    #[test]
+    fn typo_distances_count_swaps_once() {
+        assert_eq!(typo_distance("quite", "quiet"), 1);
+        assert_eq!(edit_distance("quite", "quiet"), 2);
+        assert_eq!(typo_distance("nomodset", "nomodeset"), 1);
+        assert_eq!(typo_distance("", "abc"), 3);
+        assert_eq!(typo_distance("abc", ""), 3);
+        assert_eq!(typo_distance("same", "same"), 0);
+        assert_eq!(typo_distance("ca", "abc"), 3);
+        assert_eq!(typo_distance("kitten", "sitting"), 3);
+        for (a, b) in [("rescue.taget", "rescue.target"), ("f00f", "f00d"), ("ab", "ba")] {
+            assert!(typo_distance(a, b) <= edit_distance(a, b));
+            assert_eq!(typo_distance(a, b), typo_distance(b, a));
+        }
     }
 
     #[test]

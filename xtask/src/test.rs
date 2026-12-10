@@ -2,19 +2,24 @@
 //! crates for every UEFI target, and QEMU boot tests driven over serial.
 //!
 //! Each disk carries a `catnip.toml` with `debug.test_events`, so Catnip
-//! prints `CATNIP:EVENT …` lines on serial (`problem`, `ready`, `select`,
-//! `boot`, `boot-failed`); the tests wait for them and type keys back
-//! through the serial console, where OVMF's terminal driver turns VT100
-//! sequences into key presses. Copies of Catnip stand in for Windows, a UKI
-//! and a kernel: chainloading one starts another Catnip, whose `ready`
+//! prints `CATNIP:EVENT …` lines on serial (`problem`, `ready`, `key`,
+//! `select`, `editor`, `editor-warnings`, `editor-cancel`, `boot`,
+//! `boot-failed`); the tests wait for them and type keys back through the
+//! serial console, where OVMF's terminal driver turns VT100 sequences and
+//! control codes into key presses. Copies of Catnip stand in for Windows, a
+//! UKI and a kernel: chainloading one starts another Catnip, whose `ready`
 //! event says where it was loaded from and with which options.
 //!
 //! - **Menu**: manual entries (one a sub-entry with a hotkey), BLS entries
 //!   (one deduplicated, one out of tries, one broken), a UKI, an entry on an
-//!   XBOOTLDR partition, Windows, a hidden EFI shell. A kernel that is not
-//!   an EFI image fails to load and shows the error dialog; then the UKI,
-//!   the XBOOTLDR entry (with its options) and "Windows" are chainloaded in
-//!   turn, and the last Catnip shuts the machine down.
+//!   XBOOTLDR partition, Windows, a hidden EFI shell. In the editor, the
+//!   broken entry gets a typo flagged and undone, a name completed with
+//!   Tab, a preset chip, and its kernel path fixed behind F2, then boots: a
+//!   Catnip comes up with the edited options. There, a kernel that is not
+//!   an EFI image fails to load and shows the error dialog; then the UKI
+//!   (with an edited command line), the XBOOTLDR entry (after an edit
+//!   thrown away with Esc) and "Windows" are chainloaded in turn, and the
+//!   last Catnip shuts the machine down.
 //! - **Safe mode**: a `catnip.toml` with a syntax error still gets its
 //!   `[debug]` settings, reports the error with line and column, and the
 //!   discovered default boots when the countdown ends.
@@ -22,6 +27,10 @@
 //!   chosen by a `default` glob without a key press; the kernel's test
 //!   `/init` prints the command line (from two `options` lines) and both
 //!   initrds' markers, then powers off.
+//! - **Editor** (when a kernel is found), M3's gate: an entry whose
+//!   `root=PARTUUID=` has a typo gets a warning naming the partition it
+//!   probably meant; the typo is fixed in the editor, the warning goes, and
+//!   the kernel boots with the fixed line.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -40,9 +49,19 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// From pressing Enter to the test init's output, kernel boot included.
 const LINUX_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// VT100 cursor-down, as a serial terminal sends it.
+/// VT100 keys, as a serial terminal sends them.
 const DOWN: &[u8] = b"\x1b[B";
+const UP: &[u8] = b"\x1b[A";
+const LEFT: &[u8] = b"\x1b[D";
+const RIGHT: &[u8] = b"\x1b[C";
+const F2: &[u8] = b"\x1bOQ";
+const ESC: &[u8] = b"\x1b";
 const ENTER: &[u8] = b"\r";
+const TAB: &[u8] = b"\t";
+const BACKSPACE: &[u8] = b"\x08";
+/// Ctrl and a letter arrive as control codes.
+const CTRL_U: &[u8] = b"\x15";
+const CTRL_W: &[u8] = b"\x17";
 
 /// What every test configuration starts with.
 const DEBUG: &str = "[debug]\nserial = true\ntest_events = true\n";
@@ -62,9 +81,12 @@ pub fn run(args: &TestArgs) -> Result<ExitCode> {
         menu_test(&efi).context("QEMU menu test")?;
         safe_mode_test(&efi).context("QEMU safe-mode test")?;
         match linux::find_kernel() {
-            Some(kernel) => linux_test(&efi, &kernel, &build_args).context("QEMU Linux boot test")?,
+            Some(kernel) => {
+                linux_test(&efi, &kernel, &build_args).context("QEMU Linux boot test")?;
+                editor_test(&efi, &kernel, &build_args).context("QEMU editor test")?;
+            }
             None => eprintln!(
-                "xtask: skipping the Linux boot test: no readable kernel found (set CATNIP_TEST_KERNEL to one)"
+                "xtask: skipping the Linux boot and editor tests: no readable kernel found (set CATNIP_TEST_KERNEL to one)"
             ),
         }
     }
@@ -146,21 +168,65 @@ fn menu_test(efi: &Path) -> Result<()> {
         ],
     )?;
 
+    eprintln!("xtask: menu: editing the broken entry: a typo, Tab completion, a chip, the kernel path");
+    vm.send(b"e")?;
+    vm.expect("CATNIP:EVENT editor id=broken line=quiet", STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT editor-warnings none", STEP_TIMEOUT)?;
+    vm.send(b" nomodset")?;
+    vm.expect("CATNIP:EVENT editor-warnings 1: `nomodset`: did you mean `nomodeset`?", STEP_TIMEOUT)?;
+    vm.send(CTRL_W)?;
+    vm.expect("CATNIP:EVENT editor-warnings none", STEP_TIMEOUT)?;
+    vm.send(b"nomod")?;
+    vm.send(TAB)?; // completes `nomodeset`
+    vm.expect("CATNIP:EVENT key Tab", STEP_TIMEOUT)?;
+    vm.send(TAB)?; // nothing more to complete: on to the chips
+    vm.send(RIGHT)?;
+    vm.send(b" ")?; // systemd.unit=rescue.target
+    vm.expect("CATNIP:EVENT key Space", STEP_TIMEOUT)?;
+    // F2 shows the paths; from the chips, Up three times reaches the kernel.
+    vm.send(F2)?;
+    vm.expect("CATNIP:EVENT key F2", STEP_TIMEOUT)?;
+    for _ in 0..3 {
+        vm.send(UP)?;
+    }
+    vm.send(CTRL_U)?;
+    vm.send(b"/EFI/catnip/catnipx64.efi")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=broken edited", STEP_TIMEOUT)?;
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(
+        &ready,
+        &[r"image=\EFI\catnip\catnipx64.efi", "default=broken", "options=quiet nomodeset systemd.unit=rescue.target"],
+    )?;
+
     eprintln!("xtask: menu: booting the broken kernel by its sub-entry's hotkey");
     vm.send(b"r")?;
     vm.expect("CATNIP:EVENT boot id=broken-rescue", STEP_TIMEOUT)?;
     vm.expect("CATNIP:EVENT boot-failed id=broken-rescue", STEP_TIMEOUT)?;
     vm.send(b"x")?; // dismisses the error dialog
 
-    eprintln!("xtask: menu: chainloading the UKI");
+    eprintln!("xtask: menu: chainloading the UKI with an edited command line");
     vm.select("catnip-uki.efi")?;
+    vm.send(b"e")?;
+    vm.expect("CATNIP:EVENT editor id=catnip-uki.efi line=catnip.test=uki-embedded", STEP_TIMEOUT)?;
+    vm.send(CTRL_U)?;
+    vm.send(b"catnip.test=uki-edited")?;
     vm.send(ENTER)?;
-    vm.expect("CATNIP:EVENT boot id=catnip-uki.efi", STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT boot id=catnip-uki.efi edited", STEP_TIMEOUT)?;
     let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
-    expect_in(&ready, &[r"image=\EFI\Linux\catnip-uki.efi", "default=broken"])?;
+    expect_in(&ready, &[r"image=\EFI\Linux\catnip-uki.efi", "default=broken", "options=catnip.test=uki-edited"])?;
 
-    eprintln!("xtask: menu: booting the entry on XBOOTLDR");
+    eprintln!("xtask: menu: booting the entry on XBOOTLDR, after an edit thrown away");
     vm.select("xbl")?;
+    vm.send(b"e")?;
+    vm.expect("CATNIP:EVENT editor id=xbl line=catnip.test=xbootldr", STEP_TIMEOUT)?;
+    vm.send(BACKSPACE)?;
+    vm.expect("CATNIP:EVENT editor-warnings", STEP_TIMEOUT)?;
+    // With an edit on screen, the first Esc only asks.
+    vm.send(ESC)?;
+    vm.expect("CATNIP:EVENT key Esc", STEP_TIMEOUT)?;
+    vm.send(ESC)?;
+    vm.expect("CATNIP:EVENT editor-cancel id=xbl", STEP_TIMEOUT)?;
     vm.send(ENTER)?;
     vm.expect("CATNIP:EVENT boot id=xbl", STEP_TIMEOUT)?;
     let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
@@ -186,7 +252,7 @@ fn menu_test(efi: &Path) -> Result<()> {
     vm.send(ENTER)?;
     vm.expect("CATNIP:EVENT boot id=shutdown", STEP_TIMEOUT)?;
     vm.expect_clean_exit()?;
-    eprintln!("xtask: menu: config, BLS, UKI, XBOOTLDR, hotkey, error dialog, chainload and shutdown work");
+    eprintln!("xtask: menu: config, BLS, UKI, XBOOTLDR, editor, hotkey, error dialog, chainload and shutdown work");
     Ok(())
 }
 
@@ -265,6 +331,62 @@ fn linux_test(efi: &Path, kernel: &Path, build_args: &BuildArgs) -> Result<()> {
     vm.expect("CATNIP-INIT poweroff", STEP_TIMEOUT)?;
     vm.expect_clean_exit()?;
     eprintln!("xtask: linux: the hidden menu booted the BLS entry; the kernel got its command line and both initrds");
+    Ok(())
+}
+
+/// M3's gate: a broken `root=` is fixed in the editor and booted.
+fn editor_test(efi: &Path, kernel: &Path, build_args: &BuildArgs) -> Result<()> {
+    eprintln!("xtask: editor: fixing a broken root= and booting {}", kernel.display());
+    let root = image::ROOT_PARTUUID.to_string();
+    // One hex digit off, as a hand-copied PARTUUID might be.
+    let typo = format!("{}f", &root[..root.len() - 1]);
+    let broken = format!("console=ttyS0 quiet panic=-1 root=PARTUUID={typo} rw");
+    let fixed = format!("console=ttyS0 quiet panic=-1 root=PARTUUID={root} rw");
+    let linux = linux::esp_files(kernel, None, &out_dir(build_args)?)?;
+    let initrds: Vec<String> = linux.initrds.iter().map(|i| format!("\"{i}\"")).collect();
+    let config = format!(
+        "{DEBUG}\n[boot]\ntimeout = -1\n\n[[entry]]\nid = \"arch\"\ntitle = \"Arch Linux\"\nkernel = \"{}\"\ninitrd = [{}]\noptions = \"{broken}\"\n",
+        linux.kernel,
+        initrds.join(", ")
+    );
+    let mut esp = image::catnip_files(efi, Arch::X86_64)?;
+    esp.extend(linux.files);
+    esp.extend(files(&[(CONFIG_PATH, config.as_bytes())]));
+    let disk = image::write_disk_image(efi, "disk-editor.img", &esp, None)?;
+    let mut vm = Vm::start(&disk)?;
+
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(&ready, &["config=ok", "entries=arch,", "default=arch"])?;
+    vm.send(b"e")?;
+    vm.expect(&format!("CATNIP:EVENT editor id=arch line={broken}"), STEP_TIMEOUT)?;
+    vm.expect(
+        &format!(
+            "CATNIP:EVENT editor-warnings 1: `root=`: the firmware sees no partition with PARTUUID {typo}; did you mean {root}?"
+        ),
+        STEP_TIMEOUT,
+    )?;
+    // The cursor starts at the end: step back over ` rw`, fix the digit.
+    for _ in 0..3 {
+        vm.send(LEFT)?;
+    }
+    vm.send(BACKSPACE)?;
+    vm.send(&root.as_bytes()[root.len() - 1..])?;
+    vm.expect("CATNIP:EVENT editor-warnings none", STEP_TIMEOUT)?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=arch edited", STEP_TIMEOUT)?;
+
+    let got = vm.expect("CATNIP-INIT cmdline=", LINUX_TIMEOUT)?;
+    let got = got.split_once("CATNIP-INIT cmdline=").map_or("", |(_, rest)| rest.trim());
+    if got != fixed {
+        bail!("the kernel got the command line `{got}`, not `{fixed}`");
+    }
+    let main = vm.expect("CATNIP-INIT main=", STEP_TIMEOUT)?;
+    if !main.contains(linux::MAIN_MARKER) {
+        bail!("the initrds did not arrive after editing: {main}");
+    }
+    vm.expect("CATNIP-INIT poweroff", STEP_TIMEOUT)?;
+    vm.expect_clean_exit()?;
+    eprintln!("xtask: editor: the PARTUUID typo was flagged with the right partition, fixed, and booted");
     Ok(())
 }
 

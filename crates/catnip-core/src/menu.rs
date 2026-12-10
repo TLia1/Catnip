@@ -5,17 +5,20 @@
 //! It never draws and never touches the firmware, so all of its behaviour is
 //! tested on the host.
 //!
-//! The views so far: the menu, the log, the list of problems found in the
-//! configuration and entries, and the error dialog shown when a boot fails.
-//! The editor, the snapshot list and the other states from the design
-//! arrive with their milestones.
+//! The views so far: the menu, the command-line editor, the log, the list
+//! of problems found in the configuration and entries, and the error dialog
+//! shown when a boot fails. The snapshot list and the other states from the
+//! design arrive with their milestones.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::config::{MenuMode, Timeout};
 use crate::diag::{self, Problem, Severity};
-use crate::entry::Entry;
+use crate::editor::{Editor, Outcome};
+use crate::entry::{Entry, EntryKind};
+use crate::guid::Guid;
 pub use crate::key::Key;
 use crate::key::{Action, Bindings};
 
@@ -31,6 +34,8 @@ pub struct ErrorReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum View {
     Menu,
+    /// The command-line editor; [`Menu::editor`] has its state.
+    Editor,
     Log,
     Problems,
     Error(ErrorReport),
@@ -45,15 +50,46 @@ pub struct Redraw {
     pub selection: Option<(usize, usize)>,
     /// The countdown line.
     pub countdown: bool,
+    /// The editor's lines, chips, warnings and message.
+    pub editor: bool,
+}
+
+/// What happened in the editor, for the log and the test events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorEvent {
+    Opened,
+    /// A line's text changed, so the warnings may have too.
+    Edited,
+    /// Esc: the edits are gone.
+    Cancelled,
 }
 
 /// The answer to a key or a tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Update {
     pub redraw: Redraw,
-    /// Boot the entry at this index. If booting fails, report it with
-    /// [`Menu::boot_failed`].
+    /// Boot the entry at this index: get it with [`Menu::boot_entry`],
+    /// which has the editor's changes when the editor booted it. If booting
+    /// fails, report it with [`Menu::boot_failed`].
     pub boot: Option<usize>,
+    pub editor: Option<EditorEvent>,
+}
+
+/// The command-line editor's settings.
+#[derive(Debug, Clone)]
+pub struct EditorOptions {
+    /// `e` opens the editor (`editor.mode = "enabled"`).
+    pub enabled: bool,
+    /// The chips under the line (`editor.presets`).
+    pub presets: Vec<String>,
+    /// Secure Boot is on, so a UKI ignores any command line but its own.
+    pub secure_boot: bool,
+}
+
+impl Default for EditorOptions {
+    fn default() -> Self {
+        Self { enabled: true, presets: Vec::new(), secure_boot: false }
+    }
 }
 
 /// How the menu starts.
@@ -68,6 +104,7 @@ pub struct Options {
     pub problems: Vec<Problem>,
     /// `catnip.toml` did not parse and built-in defaults are in use.
     pub safe_mode: bool,
+    pub editor: EditorOptions,
 }
 
 /// The menu: the entries, the selection, the countdown and the open view.
@@ -86,6 +123,15 @@ pub struct Menu {
     log: Scroll,
     /// Lines down from the first one.
     problem_scroll: Scroll,
+    editor_options: EditorOptions,
+    /// The open editor; kept after it boots, so that if booting fails the
+    /// edits are still there the next time `e` is pressed on that entry.
+    editor: Option<Editor>,
+    /// The edited entry the editor just asked to boot, with its index.
+    edited: Option<(usize, Entry)>,
+    /// PARTUUIDs of the partitions the firmware sees, for the editor's
+    /// `root=PARTUUID=` check.
+    partitions: Option<Vec<Guid>>,
 }
 
 /// How far a scrolling view is from its starting end.
@@ -144,6 +190,10 @@ impl Menu {
             safe_mode: options.safe_mode,
             log: Scroll::default(),
             problem_scroll: Scroll::default(),
+            editor_options: options.editor,
+            editor: None,
+            edited: None,
+            partitions: None,
         }
     }
 
@@ -170,6 +220,43 @@ impl Menu {
     #[must_use]
     pub fn view(&self) -> &View {
         &self.view
+    }
+
+    /// The editor, while [`View::Editor`] is open.
+    #[must_use]
+    pub fn editor(&self) -> Option<&Editor> {
+        self.editor.as_ref().filter(|_| self.view == View::Editor)
+    }
+
+    /// Tells the editor how many characters a row of its lines holds.
+    pub fn set_editor_width(&mut self, width: usize) {
+        if let Some(editor) = &mut self.editor {
+            editor.set_width(width);
+        }
+    }
+
+    /// The PARTUUIDs of every partition the firmware sees, which the
+    /// editor checks `root=PARTUUID=…` against. Until this is called it
+    /// does not check them.
+    pub fn set_partitions(&mut self, partitions: Vec<Guid>) {
+        self.partitions = Some(partitions);
+    }
+
+    /// Whether `e` opens the editor on the selected entry.
+    #[must_use]
+    pub fn can_edit(&self) -> bool {
+        self.editor_options.enabled
+            && self.selected_entry().is_some_and(|e| matches!(e.kind, EntryKind::Linux { .. } | EntryKind::Uki { .. }))
+    }
+
+    /// The entry to boot for an [`Update::boot`] of `index`: the editor's
+    /// edited copy if the editor asked for this boot, else the entry as
+    /// configured. An edit is used once.
+    pub fn boot_entry(&mut self, index: usize) -> Entry {
+        match self.edited.take() {
+            Some((edited, entry)) if edited == index => entry,
+            _ => self.entries[index].clone(),
+        }
     }
 
     #[must_use]
@@ -220,6 +307,7 @@ impl Menu {
 
     /// Advances the countdown by `elapsed_ms` of timer ticks.
     pub fn on_tick(&mut self, elapsed_ms: u64) -> Update {
+        self.edited = None;
         let mut update = Update::default();
         let Some(left) = self.countdown_ms else { return update };
         let before = self.countdown_secs();
@@ -239,6 +327,8 @@ impl Menu {
     }
 
     pub fn on_key(&mut self, key: Key) -> Update {
+        // Only the key that boots from the editor may boot its edit.
+        self.edited = None;
         let mut update = Update::default();
         // Any key stops the countdown, whichever view it lands in.
         if self.countdown_ms.take().is_some() {
@@ -246,6 +336,7 @@ impl Menu {
         }
         match self.view {
             View::Menu => self.menu_key(key, &mut update),
+            View::Editor => self.editor_key(key, &mut update),
             View::Log => {
                 if self.closes(key, Action::Log) {
                     self.open(View::Menu, &mut update);
@@ -277,7 +368,7 @@ impl Menu {
     pub fn boot_failed(&mut self, report: ErrorReport) -> Update {
         self.countdown_ms = None;
         self.view = View::Error(report);
-        Update { redraw: Redraw { all: true, ..Redraw::default() }, boot: None }
+        Update { redraw: Redraw { all: true, ..Redraw::default() }, ..Update::default() }
     }
 
     fn menu_key(&mut self, key: Key, update: &mut Update) {
@@ -291,6 +382,7 @@ impl Menu {
             Key::Escape => {}
             _ => match self.bindings.action(key) {
                 Some(Action::Boot) if !self.entries.is_empty() => update.boot = Some(self.selected),
+                Some(Action::Edit) => self.open_editor(update),
                 Some(Action::Log) => {
                     self.log.offset = 0;
                     self.open(View::Log, update);
@@ -307,6 +399,68 @@ impl Menu {
                     }
                 }
             },
+        }
+    }
+
+    /// Opens the editor on the selected entry, if it has a command line to
+    /// edit, with the edits from a boot that failed if there were some.
+    fn open_editor(&mut self, update: &mut Update) {
+        if !self.can_edit() {
+            return;
+        }
+        let entry = &self.entries[self.selected];
+        if let EntryKind::Uki { embedded_cmdline, .. } = &entry.kind
+            && self.editor_options.secure_boot
+        {
+            let mut lines = alloc::vec![
+                String::from("Secure Boot is on, so this Unified Kernel Image boots with the command line"),
+                String::from("signed into it and ignores any other."),
+            ];
+            if let Some(cmdline) = embedded_cmdline {
+                lines.extend([String::new(), format!("Its command line: {cmdline}")]);
+            }
+            let report = ErrorReport { title: format!("Cannot edit {}", entry.title), lines };
+            self.open(View::Error(report), update);
+            return;
+        }
+        self.editor = match self.editor.take() {
+            Some(mut kept) if kept.index() == self.selected => {
+                kept.reopen();
+                Some(kept)
+            }
+            _ => Editor::open(self.selected, entry, &self.editor_options.presets, self.partitions.clone()),
+        };
+        if self.editor.is_some() {
+            self.open(View::Editor, update);
+            update.editor = Some(EditorEvent::Opened);
+        }
+    }
+
+    fn editor_key(&mut self, key: Key, update: &mut Update) {
+        let Some(editor) = &mut self.editor else {
+            self.open(View::Menu, update);
+            return;
+        };
+        match editor.handle(key) {
+            Outcome::Stay { changed } => {
+                update.redraw.editor = true;
+                if changed {
+                    update.editor = Some(EditorEvent::Edited);
+                }
+            }
+            Outcome::Cancel => {
+                self.editor = None;
+                self.open(View::Menu, update);
+                update.editor = Some(EditorEvent::Cancelled);
+            }
+            Outcome::Boot => {
+                let index = editor.index();
+                self.edited = Some((index, editor.apply(&self.entries[index])));
+                // Nothing to redraw: booting clears the screen, and a
+                // failure opens the error dialog, then the menu.
+                self.view = View::Menu;
+                update.boot = Some(index);
+            }
         }
     }
 
@@ -607,6 +761,147 @@ mod tests {
 
     fn menu_without_problems() -> Menu {
         menu()
+    }
+
+    fn linux(id: &str, cmdline: &str) -> Entry {
+        let kind = EntryKind::Linux {
+            volume: VolumeRef::Esp,
+            kernel: EfiPath::from_bls("/vmlinuz-linux"),
+            initrds: Vec::new(),
+            cmdline: cmdline.into(),
+            legacy_initrd: false,
+        };
+        Entry::new(id, id, kind, Origin::Config)
+    }
+
+    fn uki(id: &str) -> Entry {
+        let kind = EntryKind::Uki {
+            volume: VolumeRef::Esp,
+            path: EfiPath::from_bls("/EFI/Linux/arch.efi"),
+            cmdline: None,
+            embedded_cmdline: Some("root=signed".into()),
+        };
+        Entry::new(id, id, kind, Origin::Uki)
+    }
+
+    fn editing(editor: EditorOptions) -> Menu {
+        let mut windows = os("windows");
+        windows.hotkey = Some(Key::Char('w'));
+        let entries = vec![linux("arch", "root=x rw"), windows, uki("arch.efi"), tool("reboot", EntryKind::Reboot)];
+        Menu::new(entries, Options { editor, ..with(Some(0), Some(5000)) })
+    }
+
+    fn cmdline(entry: &Entry) -> &str {
+        match &entry.kind {
+            EntryKind::Linux { cmdline, .. } => cmdline,
+            EntryKind::Uki { cmdline, .. } => cmdline.as_deref().unwrap_or("<embedded>"),
+            _ => "<none>",
+        }
+    }
+
+    fn editor_text(menu: &Menu) -> String {
+        menu.editor().expect("the editor is open").line(crate::editor::Field::Cmdline).text()
+    }
+
+    #[test]
+    fn edits_boot_once() {
+        let mut menu = editing(EditorOptions::default());
+        assert!(menu.can_edit());
+        let update = menu.on_key(Key::Char('e'));
+        assert_eq!(update.editor, Some(EditorEvent::Opened));
+        assert!(update.redraw.all);
+        assert_eq!(menu.view(), &View::Editor);
+        assert_eq!(menu.countdown_secs(), None);
+        assert_eq!(editor_text(&menu), "root=x rw");
+
+        let update = menu.on_key(Key::Char('w'));
+        assert_eq!(update.editor, Some(EditorEvent::Edited));
+        assert_eq!(update.boot, None, "a hotkey is just a letter in the editor");
+        assert!(update.redraw.editor && !update.redraw.all);
+        let update = menu.on_key(Key::Left);
+        assert_eq!((update.editor, update.redraw.editor), (None, true));
+
+        let update = menu.on_key(Key::Enter);
+        assert_eq!(update.boot, Some(0));
+        assert_eq!(menu.view(), &View::Menu);
+        assert!(menu.editor().is_none());
+        assert_eq!(cmdline(&menu.boot_entry(0)), "root=x rww");
+        assert_eq!(cmdline(&menu.boot_entry(0)), "root=x rw", "an edit boots once");
+    }
+
+    #[test]
+    fn a_failed_edited_boot_keeps_the_edit_for_the_editor_only() {
+        let mut menu = editing(EditorOptions::default());
+        menu.on_key(Key::Char('e'));
+        menu.on_key(Key::Char('q'));
+        assert_eq!(menu.on_key(Key::Function(10)).boot, Some(0));
+        menu.boot_failed(ErrorReport { title: "Boot failed".into(), lines: Vec::new() });
+        menu.on_key(Key::Char('x'));
+        assert_eq!(menu.view(), &View::Menu);
+        // Enter on the menu boots the entry as configured.
+        assert_eq!(menu.on_key(Key::Enter).boot, Some(0));
+        assert_eq!(cmdline(&menu.boot_entry(0)), "root=x rw");
+        // The editor comes back with the edit, until Esc throws it away.
+        menu.on_key(Key::Char('e'));
+        assert_eq!(editor_text(&menu), "root=x rwq");
+        assert_eq!(menu.on_key(Key::Escape).editor, None, "the first Esc asks");
+        assert_eq!(menu.view(), &View::Editor);
+        let update = menu.on_key(Key::Escape);
+        assert_eq!(update.editor, Some(EditorEvent::Cancelled));
+        assert!(update.redraw.all);
+        assert_eq!(menu.view(), &View::Menu);
+        menu.on_key(Key::Char('e'));
+        assert_eq!(editor_text(&menu), "root=x rw");
+    }
+
+    #[test]
+    fn some_entries_cannot_be_edited() {
+        let mut menu = editing(EditorOptions::default());
+        menu.on_key(Key::Down);
+        assert!(!menu.can_edit());
+        assert_eq!(menu.on_key(Key::Char('e')), Update::default());
+        menu.on_key(Key::End);
+        assert_eq!(menu.on_key(Key::Char('e')), Update::default());
+        assert_eq!(menu.on_key(Key::Ctrl('e')), Update::default());
+        assert_eq!(menu.view(), &View::Menu);
+
+        let mut menu = editing(EditorOptions { enabled: false, ..EditorOptions::default() });
+        assert!(!menu.can_edit());
+        menu.on_key(Key::Char('e'));
+        assert_eq!(menu.view(), &View::Menu);
+    }
+
+    #[test]
+    fn ukis_under_secure_boot_explain_instead() {
+        let mut menu = editing(EditorOptions::default());
+        menu.on_key(Key::Down);
+        menu.on_key(Key::Down);
+        menu.on_key(Key::Char('e'));
+        assert_eq!(menu.view(), &View::Editor);
+        assert_eq!(editor_text(&menu), "root=signed");
+
+        let mut menu = editing(EditorOptions { secure_boot: true, ..EditorOptions::default() });
+        menu.on_key(Key::Down);
+        menu.on_key(Key::Down);
+        assert!(menu.can_edit());
+        let update = menu.on_key(Key::Char('e'));
+        assert_eq!(update.editor, None);
+        let View::Error(report) = menu.view() else { panic!("{:?}", menu.view()) };
+        assert_eq!(report.title, "Cannot edit arch.efi");
+        assert!(report.lines.iter().any(|l| l.contains("root=signed")), "{report:?}");
+    }
+
+    #[test]
+    fn partitions_reach_the_editor() {
+        let mut menu = editing(EditorOptions::default());
+        menu.set_partitions(vec![Guid::parse("ca7c0de0-0000-4000-8000-00000000f00d").unwrap()]);
+        menu.on_key(Key::Char('e'));
+        menu.set_editor_width(40);
+        for c in " root=PARTUUID=ca7c0de0-0000-4000-8000-00000000f00f".chars() {
+            menu.on_key(Key::Char(c));
+        }
+        let warnings = menu.editor().unwrap().warnings();
+        assert!(warnings.iter().any(|w| w.message.contains("did you mean ca7c0de0")), "{warnings:?}");
     }
 
     #[test]

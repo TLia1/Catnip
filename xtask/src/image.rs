@@ -1,5 +1,7 @@
-//! A GPT disk image holding a FAT32 EFI System Partition and, optionally,
-//! an Extended Boot Loader partition (XBOOTLDR), built without root, loop
+//! A GPT disk image holding a FAT32 EFI System Partition, optionally an
+//! Extended Boot Loader partition (XBOOTLDR), and an empty Linux partition
+//! standing in for the root file system, so that `root=PARTUUID=…` names a
+//! partition the firmware sees but cannot read. Built without root, loop
 //! devices or mtools.
 //!
 //! ESP contents, plus whatever the caller adds (`catnip.toml`, a kernel,
@@ -30,6 +32,7 @@ const MIB: u64 = 1024 * 1024;
 /// A realistic ESP size. The image file is sparse, so it costs ~2 MiB on disk.
 const ESP_SIZE: u64 = 512 * MIB;
 const XBOOTLDR_SIZE: u64 = 64 * MIB;
+const ROOT_SIZE: u64 = 8 * MIB;
 /// 1 MiB before the partitions (alignment, GPT) and 1 MiB after (backup GPT).
 const GPT_OVERHEAD: u64 = 2 * MIB;
 const ALIGN_LBAS: u64 = MIB / SECTOR;
@@ -38,6 +41,7 @@ const ALIGN_LBAS: u64 = MIB / SECTOR;
 const DISK_GUID: Uuid = uuid!("ca7c0de0-0000-4000-8000-000000000d15");
 pub const ESP_PARTUUID: Uuid = uuid!("ca7c0de0-0000-4000-8000-000000000e5b");
 pub const XBOOTLDR_PARTUUID: Uuid = uuid!("ca7c0de0-0000-4000-8000-00000000b001");
+pub const ROOT_PARTUUID: Uuid = uuid!("ca7c0de0-0000-4000-8000-00000000f00d");
 const ESP_VOLUME_ID: u32 = 0xCA70_0E5B;
 const XBOOTLDR_VOLUME_ID: u32 = 0xCA70_B001;
 
@@ -61,7 +65,7 @@ pub fn write_disk_image(efi: &Path, name: &str, esp: &[EspFile], xbootldr: Optio
     write_image(&path, esp, xbootldr).with_context(|| format!("writing disk image {}", path.display()))?;
     let extra = xbootldr.map(|f| format!(", {} MiB XBOOTLDR with {} files", XBOOTLDR_SIZE / MIB, f.len()));
     eprintln!(
-        "xtask: wrote {} (GPT, {} MiB FAT32 ESP with {} files{})",
+        "xtask: wrote {} (GPT, {} MiB FAT32 ESP with {} files{}, empty root partition {ROOT_PARTUUID})",
         path.display(),
         ESP_SIZE / MIB,
         esp.len(),
@@ -76,7 +80,8 @@ struct Partition<'a> {
     size: u64,
     kind: partition_types::Type,
     uuid: Uuid,
-    format: FormatVolumeOptions,
+    /// `None` leaves it unformatted.
+    format: Option<FormatVolumeOptions>,
     files: &'a [EspFile],
 }
 
@@ -86,11 +91,13 @@ fn write_image(path: &Path, esp: &[EspFile], xbootldr: Option<&[EspFile]>) -> Re
         size: ESP_SIZE,
         kind: partition_types::EFI,
         uuid: ESP_PARTUUID,
-        format: FormatVolumeOptions::new()
-            .fat_type(FatType::Fat32)
-            .bytes_per_cluster(4096)
-            .volume_id(ESP_VOLUME_ID)
-            .volume_label(*b"CATNIP ESP "),
+        format: Some(
+            FormatVolumeOptions::new()
+                .fat_type(FatType::Fat32)
+                .bytes_per_cluster(4096)
+                .volume_id(ESP_VOLUME_ID)
+                .volume_label(*b"CATNIP ESP "),
+        ),
         files: esp,
     }];
     if let Some(files) = xbootldr {
@@ -100,20 +107,29 @@ fn write_image(path: &Path, esp: &[EspFile], xbootldr: Option<&[EspFile]>) -> Re
             kind: partition_types::FREEDESK_BOOT,
             uuid: XBOOTLDR_PARTUUID,
             // FAT16 at this size: the firmware must read that too.
-            format: FormatVolumeOptions::new().volume_id(XBOOTLDR_VOLUME_ID).volume_label(*b"CATNIP XBL "),
+            format: Some(FormatVolumeOptions::new().volume_id(XBOOTLDR_VOLUME_ID).volume_label(*b"CATNIP XBL ")),
             files,
         });
     }
+    partitions.push(Partition {
+        name: "Linux root",
+        size: ROOT_SIZE,
+        kind: partition_types::LINUX_FS,
+        uuid: ROOT_PARTUUID,
+        format: None,
+        files: &[],
+    });
     let disk_size = partitions.iter().map(|p| p.size).sum::<u64>() + GPT_OVERHEAD;
     let mut disk = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
     disk.set_len(disk_size)?;
 
     let ranges = write_partition_table(&mut disk, disk_size, &partitions)?;
     for (partition, (first_lba, last_lba)) in partitions.into_iter().zip(ranges) {
+        let Some(format) = partition.format else { continue };
         let (start, end) = (first_lba * SECTOR, (last_lba + 1) * SECTOR);
         // Unbuffered on purpose: fscommon's BufStream flushes on drop and swallows errors.
         let mut volume = StdIoWrapper::new(StreamSlice::new(&mut disk, start, end)?);
-        let format = partition.format.hidden_sectors(u32::try_from(first_lba)?);
+        let format = format.hidden_sectors(u32::try_from(first_lba)?);
         fatfs::format_volume(&mut volume, format).with_context(|| format!("formatting the {}", partition.name))?;
         let fs =
             FileSystem::new(volume, FsOptions::new()).with_context(|| format!("opening the {}", partition.name))?;

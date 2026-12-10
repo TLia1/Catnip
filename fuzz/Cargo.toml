@@ -68,3 +68,17 @@ path = "fuzz_targets/glob.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "cmdline"
+path = "fuzz_targets/cmdline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "editor"
+path = "fuzz_targets/editor.rs"
+test = false
+doc = false
+bench = false

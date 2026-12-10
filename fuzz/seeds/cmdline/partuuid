@@ -1,0 +1,1 @@
+root=partuuid=ca7c0de0-0000-4000-8000-00000000f00d resume=PARTUUID=nope rd.luks.uuid=x rd-luks.uuid=y "unbalanced

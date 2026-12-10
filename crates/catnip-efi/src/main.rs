@@ -4,9 +4,11 @@
 //! is missing or broken), discovers what there is to boot through
 //! [`catnip_core::discover`], and shows the text menu with its countdown, or,
 //! with a hidden menu, boots the default unless a key is pressed in time.
-//! The boot paths: Linux through its EFI stub with a command line and
-//! LoadFile2 initrds, UKIs and any other EFI application by chainloading. A
-//! failed boot shows an error dialog and returns to the menu.
+//! `e` opens the command-line editor on a Linux entry or a UKI; Enter there
+//! boots the edited entry once. The boot paths: Linux through its EFI stub
+//! with a command line and LoadFile2 initrds, UKIs and any other EFI
+//! application by chainloading. A failed boot shows an error dialog and
+//! returns to the menu.
 //!
 //! On the host this crate compiles to a stub, so workspace-wide `cargo test`
 //! and `cargo clippy` keep working. Build the real thing with
@@ -50,11 +52,12 @@ mod app {
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use catnip_core::config::{self, Loaded};
+    use catnip_core::config::{self, EditorMode, Loaded};
     use catnip_core::diag::Problem;
     use catnip_core::discover::{self, Context};
-    use catnip_core::entry::EfiPath;
-    use catnip_core::menu::{self, Menu, Redraw, Start, Update};
+    use catnip_core::editor::{self, Field};
+    use catnip_core::entry::{EfiPath, Entry, EntryKind};
+    use catnip_core::menu::{self, EditorEvent, Menu, Redraw, Start, Update};
     use log::{info, warn};
     use uefi::proto::loaded_image::LoadedImage;
     use uefi::runtime::{self, VariableVendor};
@@ -88,7 +91,8 @@ mod app {
             system::firmware_revision(),
             system::uefi_revision()
         );
-        info!("secure boot: {}", secure_boot_state());
+        let secure_boot = secure_boot_state();
+        info!("secure boot: {secure_boot}");
         info!("clock: {} ticks/us", clock::ticks_per_us());
 
         let esp = volume::esp();
@@ -141,6 +145,11 @@ mod app {
             bindings: config.keys.clone(),
             problems,
             safe_mode,
+            editor: menu::EditorOptions {
+                enabled: config.editor.mode == EditorMode::Enabled,
+                presets: config.editor.presets.clone(),
+                secure_boot: secure_boot == "enabled",
+            },
         };
         let mut menu = Menu::new(found.entries, options);
         let ids: Vec<&str> = menu.entries().iter().map(|e| e.id.as_str()).collect();
@@ -175,7 +184,10 @@ mod app {
                 None => {
                     let tui = shown(&mut tui, &mut menu);
                     let update = match events.wait() {
-                        Event::Key(key) => menu.on_key(key),
+                        Event::Key(key) => {
+                            logger::test_event(&format!("key {}", key.name()));
+                            menu.on_key(key)
+                        }
                         Event::Tick => menu.on_tick(TICK.as_millis() as u64),
                     };
                     apply(tui, &mut menu, update);
@@ -184,9 +196,14 @@ mod app {
                 }
             };
 
-            let entry = menu.entries()[index].clone();
-            info!("booting {} ({})", entry.id, entry.title);
-            logger::test_event(&format!("boot id={}", entry.id));
+            let entry = menu.boot_entry(index);
+            let edited = entry != menu.entries()[index];
+            if edited {
+                info!("booting {} ({}), edited: {}", entry.id, entry.title, summary(&entry));
+            } else {
+                info!("booting {} ({})", entry.id, entry.title);
+            }
+            logger::test_event(&format!("boot id={}{}", entry.id, if edited { " edited" } else { "" }));
             events.pause();
             let failure = boot_paths::boot(&entry);
             events.resume();
@@ -201,6 +218,11 @@ mod app {
     /// The text UI, set up and drawn whole the first time it is needed.
     fn shown<'a>(tui: &'a mut Option<Tui>, menu: &mut Menu) -> &'a mut Tui {
         tui.get_or_insert_with(|| {
+            // Only the editor needs these; a menu that boots without
+            // showing itself never looks.
+            let partitions = volume::partuuids();
+            info!("{} GPT partitions visible", partitions.len());
+            menu.set_partitions(partitions);
             let mut tui = Tui::new();
             tui.draw(menu, Redraw { all: true, ..Redraw::default() });
             info!("menu drawn at {} us", clock::now_us());
@@ -214,6 +236,44 @@ mod app {
             && let Some(entry) = menu.selected_entry()
         {
             logger::test_event(&format!("select id={}", entry.id));
+        }
+        let id = menu.selected_entry().map_or("?", |e| e.id.as_str());
+        match update.editor {
+            Some(EditorEvent::Opened) => {
+                if let Some(editor) = menu.editor() {
+                    let line = editor.line(Field::Cmdline).text();
+                    info!("editing {id}: {line}");
+                    logger::test_event(&format!("editor id={id} line={line}"));
+                    warnings_event(editor);
+                }
+            }
+            Some(EditorEvent::Edited) => {
+                if let Some(editor) = menu.editor() {
+                    warnings_event(editor);
+                }
+            }
+            Some(EditorEvent::Cancelled) => {
+                info!("edit of {id} discarded");
+                logger::test_event(&format!("editor-cancel id={id}"));
+            }
+            None => {}
+        }
+    }
+
+    /// `editor-warnings 1: …`, after each change, for the tests.
+    fn warnings_event(editor: &editor::Editor) {
+        logger::test_event(&format!("editor-warnings {}", editor::describe(editor.warnings())));
+    }
+
+    /// What an edited entry boots, for the log.
+    fn summary(entry: &Entry) -> String {
+        match &entry.kind {
+            EntryKind::Linux { kernel, initrds, cmdline, .. } => {
+                let initrds: Vec<&str> = initrds.iter().map(EfiPath::as_str).collect();
+                format!("kernel {kernel}, initrds [{}], command line `{cmdline}`", initrds.join(" "))
+            }
+            EntryKind::Uki { cmdline, .. } => format!("command line `{}`", cmdline.as_deref().unwrap_or_default()),
+            _ => String::new(),
         }
     }
 

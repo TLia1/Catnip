@@ -20,6 +20,7 @@ use uefi::proto::device_path::build::{self, DevicePathBuilder};
 use uefi::proto::device_path::media::{HardDrive, PartitionSignature};
 use uefi::proto::device_path::{DevicePath, DeviceSubType, DeviceType};
 use uefi::proto::loaded_image::LoadedImage;
+use uefi::proto::media::block::BlockIO;
 use uefi::proto::media::file::{
     Directory, File, FileAttribute, FileInfo, FileMode, FileSystemVolumeLabel, RegularFile,
 };
@@ -135,9 +136,24 @@ pub fn resolve(volume: &VolumeRef, path: &EfiPath) -> Result<Handle, FileError> 
         .ok_or_else(|| FileError::NoVolume(volume.clone()))
 }
 
+/// The PARTUUID of every GPT partition the firmware sees, on any disk and
+/// whatever its file system: what `root=PARTUUID=…` may name. Disks that
+/// the firmware did not connect (some "fast boot" settings) are missing.
+pub fn partuuids() -> Vec<Guid> {
+    let handles = boot::find_handles::<BlockIO>().unwrap_or_default();
+    let mut out: Vec<Guid> = handles
+        .into_iter()
+        .filter_map(|handle| gpt_entry(handle).map(|(_, unique)| unique).or_else(|| device_path_partuuid(handle)))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Opens `P` on `handle` for the caller's scope, without taking it from
-/// the drivers that use it.
-fn open_shared<P: ProtocolPointer + ?Sized>(handle: Handle) -> uefi::Result<ScopedProtocol<P>> {
+/// the drivers that use it. Drop the scope before returning, and so before
+/// Catnip starts any other image.
+pub fn open_shared<P: ProtocolPointer + ?Sized>(handle: Handle) -> uefi::Result<ScopedProtocol<P>> {
     let params = OpenProtocolParams { handle, agent: boot::image_handle(), controller: None };
     // SAFETY: GetProtocol, like systemd-boot's HandleProtocol, leaves alone
     // any driver that has the protocol open; an exclusive open would make

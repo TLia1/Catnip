@@ -2,17 +2,23 @@
 //! (DESIGN.md, Input and the event loop). Between them Catnip sleeps in
 //! `WaitForEvent`, so an idle menu uses no CPU.
 //!
-//! M1 reads keys through plain `SimpleTextInput`; `SimpleTextInputEx`, for
-//! the Ctrl combinations the editor needs, arrives with M3.
+//! Keys come through `SimpleTextInputEx` when the console has it, since only
+//! it reports Ctrl, which the editor needs for Ctrl+← and Ctrl+→. Otherwise
+//! plain `SimpleTextInput`, which (like a serial terminal) reports
+//! Ctrl+letter as the control codes 0x01–0x1A; both end up as the same
+//! [`Key`]s (DESIGN.md, Keys).
 
 use alloc::vec::Vec;
 use core::time::Duration;
 
 use catnip_core::menu::Key;
-use log::warn;
+use log::{info, warn};
 use uefi::boot::{self, EventType, TimerTrigger, Tpl};
-use uefi::proto::console::text::{Key as UefiKey, ScanCode};
-use uefi::system;
+use uefi::proto::console::text::{InputEx, Key as UefiKey, KeyData, ScanCode};
+use uefi::{Handle, system};
+use uefi_raw::protocol::console::KeyShiftState;
+
+use crate::volume;
 
 /// How often the countdown advances.
 pub const TICK: Duration = Duration::from_millis(100);
@@ -29,12 +35,23 @@ pub struct Events {
     events: Vec<uefi::Event>,
     key: Option<usize>,
     tick: Option<usize>,
+    /// The console-in handle, when it has `SimpleTextInputEx`.
+    ex: Option<Handle>,
 }
 
 impl Events {
     pub fn new() -> Self {
         let mut events = Vec::new();
-        let key = match system::with_stdin(|input| input.wait_for_key_event()) {
+        let ex = console_in().and_then(|handle| {
+            let event = volume::open_shared::<InputEx>(handle).and_then(|input| input.wait_for_key_event()).ok()?;
+            Some((handle, event))
+        });
+        info!("keyboard: {}", if ex.is_some() { "SimpleTextInputEx" } else { "SimpleTextInput" });
+        let (ex, key_event) = match ex {
+            Some((handle, event)) => (Some(handle), Ok(event)),
+            None => (None, system::with_stdin(|input| input.wait_for_key_event())),
+        };
+        let key = match key_event {
             Ok(event) => {
                 events.push(event);
                 Some(events.len() - 1)
@@ -54,7 +71,7 @@ impl Events {
                 None
             }
         };
-        Self { events, key, tick }
+        Self { events, key, tick, ex }
     }
 
     /// Blocks until the next key or tick.
@@ -66,9 +83,10 @@ impl Events {
                 return Event::Tick;
             }
             match boot::wait_for_event(&self.events) {
-                Ok(index) if Some(index) == self.key => match system::with_stdin(|input| input.read_key()) {
-                    Ok(Some(key)) => return Event::Key(map_key(key)),
-                    // The event fired but the key was already taken.
+                Ok(index) if Some(index) == self.key => match self.read_key() {
+                    Ok(Some(key)) => return Event::Key(key),
+                    // The event fired but the key was already taken, or it
+                    // was a modifier alone.
                     Ok(None) => {}
                     // A failing keyboard may keep signalling: pace the loop
                     // like a tick so the countdown still runs.
@@ -85,6 +103,16 @@ impl Events {
                     return Event::Tick;
                 }
             }
+        }
+    }
+
+    fn read_key(&self) -> uefi::Result<Option<Key>> {
+        match self.ex {
+            Some(handle) => {
+                let data = volume::open_shared::<InputEx>(handle)?.read_key()?;
+                Ok(data.and_then(map_key_ex))
+            }
+            None => system::with_stdin(|input| input.read_key()).map(|key| key.and_then(map_key)),
         }
     }
 
@@ -133,16 +161,44 @@ fn new_tick() -> uefi::Result<uefi::Event> {
     Ok(tick)
 }
 
-/// Maps a `SimpleTextInput` key onto the menu's keys. Serial terminals send
-/// Enter as CR or LF; both count.
-fn map_key(key: UefiKey) -> Key {
-    match key {
-        UefiKey::Printable(c) => match char::from(c) {
-            '\r' | '\n' => Key::Enter,
-            '\t' => Key::Tab,
-            '\u{8}' => Key::Backspace,
-            c => Key::Char(c),
-        },
+/// The handle of the console-in device, `ConsoleInHandle` in the system table.
+fn console_in() -> Option<Handle> {
+    let table = uefi::table::system_table_raw()?;
+    // SAFETY: the system table stays valid and in place while boot services
+    // run, and this only reads one of its fields.
+    let raw = unsafe { table.as_ref() }.stdin_handle;
+    // SAFETY: the firmware put a handle (or null) there; it is only used to
+    // open a protocol, which fails cleanly on a stale handle.
+    unsafe { Handle::from_ptr(raw) }
+}
+
+/// Maps a `SimpleTextInputEx` key: Ctrl and a letter, or Ctrl and an arrow,
+/// when the firmware reports Ctrl; anything else as [`map_key`] does.
+fn map_key_ex(data: KeyData) -> Option<Key> {
+    let state = data.key_state.key_shift_state.unwrap_or(KeyShiftState::empty());
+    let ctrl = state.intersects(KeyShiftState::LEFT_CONTROL | KeyShiftState::RIGHT_CONTROL);
+    let alt = state.intersects(KeyShiftState::LEFT_ALT | KeyShiftState::RIGHT_ALT);
+    if ctrl && !alt {
+        match data.key {
+            UefiKey::Printable(c) if char::from(c).is_ascii_alphabetic() => {
+                return Some(Key::Ctrl(char::from(c).to_ascii_lowercase()));
+            }
+            UefiKey::Special(ScanCode::LEFT) => return Some(Key::CtrlLeft),
+            UefiKey::Special(ScanCode::RIGHT) => return Some(Key::CtrlRight),
+            // Some firmware already sends Ctrl+letter as a control code.
+            _ => {}
+        }
+    }
+    map_key(data.key)
+}
+
+/// Maps a `SimpleTextInput` key onto the menu's keys, or `None` for an
+/// empty report (a modifier pressed alone).
+fn map_key(key: UefiKey) -> Option<Key> {
+    Some(match key {
+        UefiKey::Printable(c) if u16::from(c) == 0 => return None,
+        UefiKey::Printable(c) => Key::from_char(char::from(c)),
+        UefiKey::Special(ScanCode::NULL) => return None,
         UefiKey::Special(code) => match code {
             ScanCode::UP => Key::Up,
             ScanCode::DOWN => Key::Down,
@@ -157,5 +213,5 @@ fn map_key(key: UefiKey) -> Key {
             ScanCode(raw @ 0x0B..=0x16) => Key::Function((raw - 0x0A) as u8),
             _ => Key::Other,
         },
-    }
+    })
 }
