@@ -1,0 +1,21 @@
+[package]
+name = "xtask"
+description = "Build, image and run Catnip: cargo xtask build | run | test | lint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+# fatfs 0.3.6, the latest release, writes `.`/`..` entries that fsck.fat and
+# strict firmware reject. Upstream master fixes that; move to 0.4 when it ships.
+fatfs = { git = "https://github.com/rafalh/rust-fatfs", rev = "38b3a7950bf0e765e34286d1dfe76c519ee347e2" }
+fscommon = "0.1.1"
+gpt = "4.1.0"
+uuid = "1.29.3"
+
+[lints]
+workspace = true

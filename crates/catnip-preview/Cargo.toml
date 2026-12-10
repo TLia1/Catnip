@@ -1,0 +1,14 @@
+[package]
+name = "catnip-preview"
+description = "Render a Catnip theme on the desktop with fixture entries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+catnip-core.workspace = true
+
+[lints]
+workspace = true

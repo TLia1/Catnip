@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/catnip-core",
+    "crates/catnip-ui",
+    "crates/catnip-efi",
+    "crates/catnipctl",
+    "crates/catnip-preview",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+catnip-core = { path = "crates/catnip-core" }
+log = { version = "0.4.35", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+# Every `unsafe` block carries a `// SAFETY:` comment (DESIGN.md, Repository layout).
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "warn"
+
+# The bootloader binary: small, no unwinding. Target size for catnipx64.efi is under 2 MiB.
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = "s"
+codegen-units = 1
