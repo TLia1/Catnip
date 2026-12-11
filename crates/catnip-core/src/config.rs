@@ -158,14 +158,19 @@ pub enum Scale {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Editor {
-    pub mode: EditorMode,
+    /// `None` when not set: the editor is then on without Secure Boot and
+    /// off with it ([`crate::lockdown::editor_access`]).
+    pub mode: Option<EditorMode>,
+    /// The hash `mode = "password"` checks against, if it parsed.
+    pub password: Option<crate::password::Hash>,
     pub presets: Vec<String>,
 }
 
 impl Default for Editor {
     fn default() -> Self {
         Self {
-            mode: EditorMode::Enabled,
+            mode: None,
+            password: None,
             presets: ["nomodeset", "systemd.unit=rescue.target", "systemd.unit=emergency.target"]
                 .map(String::from)
                 .to_vec(),
@@ -177,8 +182,7 @@ impl Default for Editor {
 pub enum EditorMode {
     Enabled,
     Disabled,
-    /// Ask for a password first (M8). Until then the editor stays
-    /// disabled, never open.
+    /// Ask for the password `editor.password` holds the hash of first.
     Password,
 }
 
@@ -225,16 +229,31 @@ pub struct Debug {
     pub test_events: bool,
 }
 
+/// `[secure_boot]`: what Catnip boots while Secure Boot is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SecureBoot {
     pub policy: Policy,
 }
 
+/// `secure_boot.policy` (DESIGN.md, Policy under Secure Boot). Without
+/// Secure Boot it changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Policy {
+    /// Signed kernels with any initrd and command line; the editor as
+    /// `editor.mode` says (off unless set).
     #[default]
     Relaxed,
+    /// UKIs and signed EFI applications only; the editor is off.
     Strict,
+}
+
+impl core::fmt::Display for Policy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Relaxed => "relaxed",
+            Self::Strict => "strict",
+        })
+    }
 }
 
 impl Config {
@@ -403,15 +422,24 @@ impl Reader {
 
     /// A string that must be one of `options`.
     fn choice<T: Copy>(&mut self, table: &Table, prefix: &str, key: &str, options: &[(&str, T)], out: &mut T) {
-        let Some((text, pos)) = self.string(table, prefix, key) else { return };
+        if let Some(value) = self.chosen(table, prefix, key, options) {
+            *out = value;
+        }
+    }
+
+    /// As [`Self::choice`], returning the value; `None` if the key is not
+    /// set or its value is not one of `options` (reported).
+    fn chosen<T: Copy>(&mut self, table: &Table, prefix: &str, key: &str, options: &[(&str, T)]) -> Option<T> {
+        let (text, pos) = self.string(table, prefix, key)?;
         match options.iter().find(|(name, _)| *name == text) {
-            Some(&(_, value)) => *out = value,
+            Some(&(_, value)) => Some(value),
             None => {
                 let names: Vec<String> = options.iter().map(|(name, _)| format!("\"{name}\"")).collect();
                 self.error(
                     pos,
                     format!("{}: expected one of {}, found \"{text}\"", path(prefix, key), names.join(", ")),
                 );
+                None
             }
         }
     }
@@ -548,17 +576,27 @@ impl Reader {
 
     fn editor(&mut self, t: &Table) -> Editor {
         const P: &str = "editor";
-        self.check_keys(t, P, &["mode", "presets"]);
+        self.check_keys(t, P, &["mode", "password", "presets"]);
         let mut editor = Editor::default();
         let modes =
             [("enabled", EditorMode::Enabled), ("disabled", EditorMode::Disabled), ("password", EditorMode::Password)];
-        self.choice(t, P, "mode", &modes, &mut editor.mode);
-        if editor.mode == EditorMode::Password
-            && let Some(mode) = t.get("mode")
-        {
-            self.warning(
+        editor.mode = self.chosen(t, P, "mode", &modes);
+        let locked = editor.mode == Some(EditorMode::Password);
+        let disabled = if locked { "; the editor stays disabled" } else { "" };
+        if let Some((text, pos)) = self.string(t, P, "password") {
+            match crate::password::Hash::parse(text) {
+                Ok(hash) => editor.password = Some(hash),
+                Err(e) => self.error(pos, format!("editor.password: {e}{disabled}")),
+            }
+            if !locked {
+                self.warning(pos, "editor.password is only asked for with mode = \"password\"".into());
+            }
+        } else if locked && let Some(mode) = t.get("mode") {
+            self.error(
                 mode.pos,
-                "editor.mode: \"password\" is not available yet, so the editor stays disabled".into(),
+                "editor.mode = \"password\" needs editor.password, a hash from `catnipctl password`; \
+                 the editor stays disabled"
+                    .into(),
             );
         }
         if let Some(presets) = self.strings(t, P, "presets") {
@@ -1297,15 +1335,31 @@ parent = "child"
     #[test]
     fn editor_settings() {
         let config = load_ok("[editor]\nmode = \"disabled\"\npresets = [\" quiet \", \"single\"]\n");
-        assert_eq!(config.editor.mode, EditorMode::Disabled);
+        assert_eq!(config.editor.mode, Some(EditorMode::Disabled));
         assert_eq!(config.editor.presets, ["quiet", "single"]);
+        assert_eq!(load_ok("").editor.mode, None, "unset: Secure Boot decides");
         assert_eq!(
             problems("[editor]\nmode = \"password\"\npresets = [\"\", \"a b\", \"x=\\\"a b\\\"\"]\n"),
             [
-                "catnip.toml:2:8: editor.mode: \"password\" is not available yet, so the editor stays disabled",
+                "catnip.toml:2:8: editor.mode = \"password\" needs editor.password, a hash from `catnipctl password`; \
+                 the editor stays disabled",
                 "catnip.toml:3:12: editor.presets: a preset cannot be empty",
                 "catnip.toml:3:16: editor.presets: `a b` is more than one parameter; give each its own preset",
             ]
+        );
+        assert_eq!(load("[editor]\nmode = \"locked\"\n").config.editor.mode, None, "a bad value keeps the default");
+        let hash = crate::password::Hash::new(b"pw", b"saltsalt", 1000);
+        let config = load_ok(&format!("[editor]\nmode = \"password\"\npassword = \"{hash}\"\n"));
+        assert_eq!(config.editor.mode, Some(EditorMode::Password));
+        assert_eq!(config.editor.password, Some(hash.clone()));
+        assert_eq!(
+            problems("[editor]\nmode = \"password\"\npassword = \"hunter2\"\n"),
+            ["catnip.toml:3:12: editor.password: expected a hash starting with `$pbkdf2-sha256$` (from `catnipctl \
+              password`), not the password itself; the editor stays disabled"]
+        );
+        assert_eq!(
+            problems(&format!("[editor]\npassword = \"{hash}\"\n")),
+            ["catnip.toml:2:12: editor.password is only asked for with mode = \"password\""]
         );
         let loaded = load("[editor]\npresets = [\"x=\\\"a b\\\"\"]\n");
         assert_eq!(loaded.config.editor.presets, ["x=\"a b\""], "quoted spaces are one parameter");

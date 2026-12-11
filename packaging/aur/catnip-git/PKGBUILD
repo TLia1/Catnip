@@ -1,16 +1,16 @@
 # Maintainer: Lia
 #
-# Builds the bootloader (catnipx64.efi) and catnipctl from the latest
-# commit. Installing the package never touches the ESP: run
+# Builds the bootloader (catnipx64.efi, or catnipaa64.efi on aarch64) and
+# catnipctl from the latest commit. Installing the package never touches the ESP: run
 # `sudo catnipctl install` once, and the pacman hook keeps the ESP's copy
 # up to date from then on.
 
 pkgname=catnip-git
 _repo=Catnip
-pkgver=0.1.0.r0.g0000000
+pkgver=1.0.0.r0.g0000000
 pkgrel=1
 pkgdesc='A UEFI boot manager themed from text files, with snapshot boot and a command-line editor'
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url='https://github.com/TLia1/Catnip'
 license=('GPL-3.0-or-later')
 depends=('gcc-libs' 'glibc' 'e2fsprogs')
@@ -18,6 +18,7 @@ makedepends=('git' 'rustup')
 optdepends=(
   'snapper: boot snapper snapshots from the menu'
   'btrfs-progs: catnipctl rollback'
+  'sbctl: sign Catnip with your own Secure Boot keys (catnipctl does it when sbctl has keys)'
 )
 provides=('catnip')
 conflicts=('catnip')
@@ -45,7 +46,7 @@ build() {
   cd "$_repo"
   cargo build --frozen --release -p catnipctl
   # makepkg's RUSTFLAGS are for the host; they must not reach the UEFI build.
-  env -u RUSTFLAGS cargo xtask build --release
+  env -u RUSTFLAGS cargo xtask build --release --arch "$CARCH"
 }
 
 check() {
@@ -56,7 +57,9 @@ check() {
 package() {
   cd "$_repo"
   install -Dm0755 target/release/catnipctl -t "$pkgdir/usr/bin"
-  install -Dm0644 target/xtask/x86_64-release/catnipx64.efi -t "$pkgdir/usr/lib/catnip"
+  local efi=catnipx64.efi
+  [[ $CARCH == aarch64 ]] && efi=catnipaa64.efi
+  install -Dm0644 "target/xtask/$CARCH-release/$efi" -t "$pkgdir/usr/lib/catnip"
   install -Dm0644 initramfs/systemd/catnip-overlay.service -t "$pkgdir/usr/lib/catnip"
 
   local theme

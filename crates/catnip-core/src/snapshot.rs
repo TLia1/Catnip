@@ -1057,11 +1057,19 @@ number = 4
             // Quotes inside the value (found by the fuzzer).
             "roo\"\"\"tflags=a b\"\"\"tflags=c d=subvol=@,compress=z",
             "rootflags=\"a b\"c\" d\"",
+            // The overlay parameter inside another one's quotes (found by the fuzzer).
+            "a=\"x catnip.overlay=1\"",
         ] {
             for subvol in ["/@snapshots/142/snapshot", "@"] {
                 let options = options(line, subvol, true);
                 assert_eq!(super::subvol(&options).as_deref(), Some(subvol), "{line:?} became {options:?}");
-                assert_eq!(options.matches("catnip.overlay=1").count(), 1, "{options:?}");
+                let chars: Vec<char> = options.chars().collect();
+                let overlay: Vec<String> = cmdline::tokens(&chars)
+                    .into_iter()
+                    .filter(|t| cmdline::key(&chars[t.clone()]) == "catnip.overlay")
+                    .map(|t| chars[t].iter().collect())
+                    .collect();
+                assert_eq!(overlay, [OVERLAY_PARAM], "{options:?}");
                 assert_eq!(super::options(&options, subvol, true), options, "not stable: {options:?}");
             }
         }

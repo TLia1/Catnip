@@ -3,7 +3,7 @@
 //! in the list, and the options a snapshot boots with name its subvolume.
 #![no_main]
 
-use catnip_core::snapshot;
+use catnip_core::{cmdline, snapshot};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -25,8 +25,19 @@ fuzz_target!(|data: &[u8]| {
         for subvol in ["/@snapshots/142/snapshot", "@"] {
             let options = snapshot::options(line, subvol, true);
             assert_eq!(snapshot::subvol(&options).as_deref(), Some(subvol), "{line:?} became {options:?}");
-            assert_eq!(options.matches("catnip.overlay=1").count(), 1, "{options:?}");
+            assert_eq!(overlay_params(&options), [snapshot::OVERLAY_PARAM], "{options:?}");
             assert_eq!(snapshot::options(&options, subvol, true), options, "not stable: {options:?}");
         }
     }
 });
+
+/// The `catnip.overlay` parameters of `options`, as the initramfs hooks
+/// read them: by parameter, so text inside another one's quotes is not one.
+fn overlay_params(options: &str) -> Vec<String> {
+    let chars: Vec<char> = options.chars().collect();
+    cmdline::tokens(&chars)
+        .into_iter()
+        .filter(|t| cmdline::key(&chars[t.clone()]) == "catnip.overlay")
+        .map(|t| chars[t].iter().collect())
+        .collect()
+}

@@ -2,7 +2,7 @@
 
 A UEFI boot manager for Linux-first machines: themed from text files, snapshot-aware, with a safe kernel command-line editor.
 
-**Status: M7 (daily driver).** Catnip boots your machine every day: Linux through the kernel's EFI stub, Unified Kernel Images, Windows and any other EFI application. Secure Boot signing comes in M8.
+**Status: 1.0 candidate (M8, hardening).** Catnip boots your machine every day: Linux through the kernel's EFI stub, Unified Kernel Images, Windows and any other EFI application, on x86_64 and aarch64, with Secure Boot (your own keys through sbctl, or shim) and TPM measurements. The [hardware test list](docs/hardware.md) is what stands between this and the 1.0 tag.
 
 ## What it does
 
@@ -11,6 +11,7 @@ A UEFI boot manager for Linux-first machines: themed from text files, snapshot-a
 - **Lets you edit the command line safely.** `E` opens an [editor](docs/editor.md) that boots an edited line once and warns about typos (`nomodset`), duplicate parameters and a `root=PARTUUID=` the firmware cannot see.
 - **Boots btrfs snapshots** with the kernel and initramfs they were taken with, read-only under an overlay, and [rolls back](docs/snapshots.md#rolling-back) to one.
 - **Speaks systemd's Boot Loader Interface**, so `bootctl`, `systemctl reboot --boot-loader-entry=`, `systemd-analyze` and boot counting work with it ([more](docs/boot-loader-interface.md)).
+- **Works with Secure Boot.** `catnipctl` signs Catnip with your [sbctl](https://github.com/Foxboron/sbctl) keys or installs it behind shim; the editor locks behind a password or turns off; the configuration and the command line handed to the kernel are measured into the TPM ([more](docs/secure-boot.md)).
 - **Never leaves you without a menu.** A mistake in `catnip.toml` or a theme is reported with its line and column, the rest still applies, and `catnipctl check` finds it before you reboot.
 
 ## Quick start

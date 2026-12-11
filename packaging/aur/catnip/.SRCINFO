@@ -1,0 +1,23 @@
+pkgbase = catnip
+	pkgdesc = A UEFI boot manager themed from text files, with snapshot boot and a command-line editor
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/TLia1/Catnip
+	install = catnip.install
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-or-later
+	makedepends = rustup
+	depends = gcc-libs
+	depends = glibc
+	depends = e2fsprogs
+	optdepends = snapper: boot snapper snapshots from the menu
+	optdepends = btrfs-progs: catnipctl rollback
+	optdepends = sbctl: sign Catnip with your own Secure Boot keys (catnipctl does it when sbctl has keys)
+	conflicts = catnip-git
+	options = !lto
+	options = !debug
+	source = catnip-1.0.0.tar.gz::https://github.com/TLia1/Catnip/archive/refs/tags/v1.0.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = catnip

@@ -1,9 +1,11 @@
 //! `cargo xtask`: build Catnip, put it on a disk image and boot it in QEMU.
 //!
 //! ```text
-//! cargo xtask build [--release] [--arch x86_64|aarch64]
-//! cargo xtask run   [--release] [--headless] [--config FILE] [--kernel PATH [--initrd PATH] [--cmdline TEXT]] [-- <extra qemu args>]
-//! cargo xtask test  [--no-qemu | TEST…]
+//! cargo xtask build   [--release] [--arch x86_64|aarch64]
+//! cargo xtask run     [--release] [--arch x86_64|aarch64] [--headless] [--secureboot] [--config FILE]
+//!                     [--kernel PATH [--initrd PATH] [--cmdline TEXT]] [-- <extra qemu args>]
+//! cargo xtask test    [--no-qemu | TEST…]
+//! cargo xtask release [--check]
 //! cargo xtask lint
 //! cargo xtask fuzz  [--time SECS] [TARGET…]
 //! cargo xtask fonts [--sans FILE] [--mono FILE]
@@ -18,6 +20,8 @@ mod image;
 mod linux;
 mod pe;
 mod qemu;
+mod release;
+mod secureboot;
 mod test;
 
 use std::path::{Path, PathBuf};
@@ -39,6 +43,9 @@ enum Cli {
     Run(RunArgs),
     /// Host unit tests, a no_std build of the portable crates, and QEMU boot tests.
     Test(TestArgs),
+    /// Build what a release ships, for both architectures, reproducibly,
+    /// with SHA256SUMS (target/xtask/release/).
+    Release(ReleaseArgs),
     /// rustfmt check and Clippy (warnings denied) for the host and the UEFI target.
     Lint,
     /// Fuzz the parsers (fuzz/fuzz_targets) with cargo-fuzz.
@@ -71,6 +78,14 @@ struct FontsArgs {
 }
 
 #[derive(Debug, Args)]
+struct ReleaseArgs {
+    /// Build everything a second time in another target directory and
+    /// fail unless the bytes are the same.
+    #[arg(long)]
+    check: bool,
+}
+
+#[derive(Debug, Args)]
 struct FuzzArgs {
     /// Seconds to fuzz each target.
     #[arg(long, default_value_t = 30)]
@@ -96,6 +111,11 @@ struct RunArgs {
     /// text, here on this terminal through serial.
     #[arg(long)]
     headless: bool,
+    /// Secure Boot on: OVMF's Secure Boot build with a test key enrolled
+    /// as PK, KEK and db, and Catnip (and an unsigned --kernel) signed with
+    /// it. Anything else unsigned on the ESP is refused by the firmware.
+    #[arg(long)]
+    secureboot: bool,
     /// The catnip.toml to put on the ESP. By default, one that turns on the
     /// serial log and, with --kernel, adds an entry for the kernel.
     #[arg(long)]
@@ -125,7 +145,8 @@ struct TestArgs {
     #[arg(long)]
     no_qemu: bool,
     /// Run only these QEMU tests, and not the host tests
-    /// (menu, safe-mode, graphics, linux, editor).
+    /// (menu, safe-mode, persistence, graphics, theme, linux, editor,
+    /// snapshots, lockdown, secureboot, tpm, aarch64).
     #[arg(conflicts_with = "no_qemu")]
     tests: Vec<String>,
 }
@@ -188,7 +209,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cli::Run(args) => {
             let efi = build::build(&args.build)?;
+            let key = if args.secureboot { Some(secureboot::test_key(&secureboot_dir())?) } else { None };
             let mut files = image::catnip_files(&efi, args.build.arch)?;
+            if let Some(key) = &key {
+                let signed = secureboot::sign(&std::fs::read(&efi)?, key, &out_dir(&args.build)?)?;
+                for (_, data) in &mut files {
+                    data.clone_from(&signed);
+                }
+                eprintln!("xtask: Catnip signed with the test key");
+            }
             let mut config = match &args.config {
                 Some(path) => {
                     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -198,24 +227,42 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 None => DEV_CONFIG.to_owned(),
             };
             if let Some(kernel) = &args.kernel {
-                let linux = linux::esp_files(kernel, args.initrd.as_deref(), &out_dir(&args.build)?)?;
+                let mut linux = linux::esp_files(kernel, args.initrd.as_deref(), &out_dir(&args.build)?)?;
                 if args.config.is_none() {
                     let cmdline = args.cmdline.as_deref().unwrap_or("console=tty0 console=ttyS0");
                     config.push_str(&linux_entry(&linux, cmdline));
+                }
+                if let Some(key) = &key
+                    && let Some((_, data)) = linux
+                        .files
+                        .iter_mut()
+                        .find(|(path, _)| path.trim_start_matches('/') == linux.kernel.trim_start_matches('/'))
+                {
+                    match secureboot::sign(data, key, &out_dir(&args.build)?) {
+                        Ok(signed) => {
+                            *data = signed;
+                            eprintln!("xtask: the kernel signed with the test key");
+                        }
+                        Err(e) => eprintln!("xtask: the kernel stays as it is ({e:#}): the firmware will refuse it"),
+                    }
                 }
                 files.extend(linux.files);
             }
             files.push(("EFI/catnip/catnip.toml".into(), config.into_bytes()));
             let disk = image::write_disk_image(&efi, "disk.img", &files, None)?;
             let display = if args.headless { qemu::Display::Headless } else { qemu::Display::default_for_session() };
-            let status = qemu::Qemu::new(args.build.arch, &disk, display)?
-                .extra_args(&args.qemu_args)
-                .command()?
-                .status()
-                .context("starting QEMU")?;
+            let mut vm = qemu::Qemu::new(args.build.arch, &disk, display)?;
+            if let Some(key) = &key {
+                vm = vm.secure_boot(key)?;
+            }
+            let status = vm.extra_args(&args.qemu_args).command()?.status().context("starting QEMU")?;
             Ok(exit_code(status))
         }
         Cli::Test(args) => test::run(&args),
+        Cli::Release(args) => {
+            release::release(args.check)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cli::Lint => lint(),
         Cli::Fuzz(args) => fuzz(&args),
         Cli::Fonts(args) => {
@@ -368,6 +415,11 @@ fn lint() -> Result<ExitCode> {
 /// The workspace root (the parent of `xtask/`).
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask lives inside the workspace")
+}
+
+/// Where the Secure Boot test key lives: made once, kept across runs.
+fn secureboot_dir() -> PathBuf {
+    target_dir().join("xtask").join("secureboot")
 }
 
 fn target_dir() -> PathBuf {

@@ -5,7 +5,9 @@ How to build, run and test Catnip from the repository. For the design behind it,
 ## Requirements
 
 - `rustup`. The toolchain and the UEFI targets in `rust-toolchain.toml` install themselves on the first build.
-- `qemu-system-x86_64` and OVMF (Arch: `qemu-desktop edk2-ovmf`; Debian/Ubuntu: `qemu-system-x86 ovmf`; Fedora: `qemu-system-x86 edk2-ovmf`). Set `CATNIP_OVMF_CODE` and `CATNIP_OVMF_VARS` if your OVMF lives somewhere unusual.
+- `qemu-system-x86_64` and OVMF (Arch: `qemu-desktop edk2-ovmf`; Debian/Ubuntu: `qemu-system-x86 ovmf`; Fedora: `qemu-system-x86 edk2-ovmf`). Set `CATNIP_OVMF_CODE` and `CATNIP_OVMF_VARS` if your OVMF lives somewhere unusual, and `CATNIP_OVMF_SECBOOT_CODE` for its Secure Boot (SMM) build.
+- `openssl`, for the Secure Boot test key and signature.
+- Optional: `qemu-system-aarch64` and AAVMF (Arch: `qemu-system-aarch64 edk2-aarch64`; Debian/Ubuntu: `qemu-system-arm qemu-efi-aarch64`) for the aarch64 test and `run --arch aarch64` (`CATNIP_AAVMF_CODE`, `CATNIP_AAVMF_VARS`); `swtpm` for the TPM measurements. Without them those parts are skipped.
 - No root: the disk image is written in user space.
 - For the Linux boot test: a readable kernel image (found at `/usr/lib/modules/$(uname -r)/vmlinuz`, or set `CATNIP_TEST_KERNEL`) and a static glibc to link the test `/init` (Arch: `glibc`; Debian/Ubuntu: `libc6-dev`; Fedora: `glibc-static`). Without a kernel the test is skipped.
 - For fuzzing: nightly Rust and `cargo-fuzz`.
@@ -19,11 +21,16 @@ cargo xtask run --config my.toml
                                 # boot with your own catnip.toml (checked first)
 cargo xtask run --kernel /usr/lib/modules/$(uname -r)/vmlinuz
                                 # also put a kernel, a test initramfs and an entry for them on the ESP
+cargo xtask run --secureboot    # OVMF's Secure Boot build, a test key enrolled, Catnip signed with it
+cargo xtask run --arch aarch64 --headless
+                                # the aarch64 build on QEMU virt with AAVMF
 cargo xtask build --release     # target/xtask/x86_64-release/catnipx64.efi
 cargo xtask build --arch aarch64
+cargo xtask release --check     # both bootloaders and catnipctl, reproducibly, with SHA256SUMS
 cargo xtask test                # unit tests, no_std builds, QEMU boot tests
 cargo xtask test graphics editor
-                                # only those QEMU tests (menu, safe-mode, persistence, graphics, theme, linux, editor, snapshots)
+                                # only those QEMU tests (menu, safe-mode, persistence, graphics, theme, linux,
+                                # editor, snapshots, lockdown, secureboot, tpm, aarch64)
 cargo xtask lint                # rustfmt check + Clippy (host and UEFI targets)
 cargo xtask fuzz --time 60      # fuzz the parsers and the editor, a minute each
 cargo xtask fonts               # remake the embedded fonts from installed Inter and Noto Sans Mono
@@ -45,7 +52,7 @@ Under `cargo xtask run`, the serial port is on your terminal: log lines appear t
 
 ### QEMU boot tests
 
-`cargo xtask test` boots QEMU ten times, with copies of Catnip standing in for Windows, a UKI and a kernel (each reports where it was loaded from and with which options). The menu, graphics, Linux and snapshots tests have a display adapter, so the menu is in graphics; the safe-mode and editor tests have none, so it is in text. Every test disk has an empty "Linux root" partition with a fixed PARTUUID, for the editor's partition checks.
+`cargo xtask test` boots QEMU some fifteen times, with copies of Catnip standing in for Windows, a UKI and a kernel (each reports where it was loaded from and with which options). The menu, graphics, Linux and snapshots tests have a display adapter, so the menu is in graphics; the safe-mode and editor tests have none, so it is in text. Every test disk has an empty "Linux root" partition with a fixed PARTUUID, for the editor's partition checks.
 
 - **Menu**: a disk with an ESP and an XBOOTLDR partition, at the resolution `display.resolution` names, manual entries (one a sub-entry with a hotkey), BLS entries (a duplicate, one out of tries, one broken), a UKI, Windows and a hidden EFI shell. It checks the order of the menu and the editor on the broken entry: a typo warning, Tab completion, a preset chip, and Ctrl+P to fix its kernel path before booting it. It checks the error dialog for a kernel that is not an EFI image, boots the UKI with an edited command line, throws an edit away, chainloads the XBOOTLDR entry and "Windows" in turn, and shuts down.
 - **Graphics** (the M4 gate), on a release build, at 1920x1080 and at 2560x1600: the first frame must come within 300 ms of Catnip starting, and at 1920x1080 each key's frame within 16 ms (with KVM; under TCG the times are only printed). Screenshots over QMP check the frame's size and background and that Down moves the selection one row.
@@ -55,6 +62,15 @@ Under `cargo xtask run`, the serial port is on your terminal: log lines appear t
 - **Linux**: a hidden menu boots the BLS entry picked by a `default` glob without a key press or any graphics; the real kernel's `/init` checks the exact command line (from two `options` lines) and both initrds.
 - **Editor** (the M3 gate): an entry whose `root=PARTUUID=` has a typo gets a warning naming the disk's real root partition; the test fixes the typo in the editor and boots, and the kernel's `/init` checks it received the fixed line.
 - **Snapshots** (the M6 gate, as far as QEMU goes): the built `catnipctl` captures the kernel and initramfs, as the pacman hook does before an update; the "update" then replaces both on the ESP (the same kernel under a bumped version, an initramfs with another marker), and `catnipctl snapshots sync` lists a snapper tree with snapshots from before and after it and one whose kernel was never captured. In the menu, `S` opens the list: the pre/post pair shares a row, the uncaptured snapshot cannot boot, and the snapshot from before the update boots with the old initramfs, its own subvolume and `catnip.overlay=1`.
+
+- **Lockdown** (M8): with `editor.mode = "password"`, `E` asks for the password; a wrong one makes the prompt wait a second, keys typed meanwhile are dropped, the right one opens the editor and the edited entry boots. The next boot asks again, and nothing typed at the prompt reaches the serial log.
+- **Secure Boot** (M8): OVMF's Secure Boot build with a test key enrolled as PK, KEK and db, written straight into its variable store, and Catnip Authenticode-signed with it (`xtask/src/secureboot.rs`). The editor is off by default, an unsigned image is refused with the error dialog, a signed "kernel" boots with any command line, and a Catnip with `secure_boot.policy = "strict"` hides its Linux entry and boots a signed UKI.
+- **TPM** (M8): without a TPM, `LoaderTpm2ActivePcrBanks` is `0` and nothing is measured; with `swtpm`, `catnip.toml` is measured into PCR 5 and a kernel's command line into PCR 12, with the SHA-256 the test computes.
+- **aarch64** (M8): the aarch64 build starts on QEMU `virt` with AAVMF, chainloads a copy of itself and shuts down.
+
+### Releases
+
+`cargo xtask release` builds `catnipx64.efi`, `catnipaa64.efi` and `catnipctl` with the release profile, the checkout's and cargo's paths remapped and, for the PE images, no PDB and lld's `/Brepro`, into `target/xtask/release/` with a `SHA256SUMS`. `--check` builds everything again in another target directory and fails unless the bytes are the same. A `v*` tag runs it in CI and publishes the files on the release page.
 
 ### Host tests
 

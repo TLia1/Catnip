@@ -40,7 +40,8 @@ animations = false         # reserved
 # palette.accent = "#f5c2e7"
 
 [editor]
-mode = "enabled"           # "enabled", "disabled" or "password"
+# mode = "enabled"         # "enabled", "disabled" or "password"; unset: enabled, off under Secure Boot
+# password = "$pbkdf2-sha256$…"   # from `catnipctl password`, for mode = "password"
 presets = ["nomodeset", "systemd.unit=rescue.target", "systemd.unit=emergency.target"]
 
 [discovery]
@@ -70,7 +71,7 @@ log_file = false           # reserved
 test_events = false
 
 [secure_boot]
-policy = "relaxed"         # reserved: "relaxed" or "strict"
+policy = "relaxed"         # "relaxed" or "strict", under Secure Boot
 
 [[entry]]
 id = "arch"
@@ -156,10 +157,11 @@ Problems in it are reported against `catnip.toml`. See [Inheritance and override
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `mode` | string | `"enabled"` | `"disabled"` turns the command-line editor (`E`) off. `"password"` is planned for M8; until then it also disables the editor, with a warning. |
+| `mode` | string | unset | `"enabled"` lets `E` open the command-line editor, `"disabled"` turns it off, `"password"` asks for `password` first. Unset, the editor is enabled without Secure Boot and off with it. |
+| `password` | string | none | The hash `catnipctl password` prints (PBKDF2-HMAC-SHA256, `$pbkdf2-sha256$ITERATIONS$SALT$HASH`), never the password itself. Only read with `mode = "password"`; without a valid one there, the editor stays off, with an error. |
 | `presets` | array of strings | `["nomodeset", "systemd.unit=rescue.target", "systemd.unit=emergency.target"]` | The chips under the command line, each one parameter that Space adds or removes. A preset with a space in it (two parameters) is an error. |
 
-See [the command-line editor](editor.md).
+See [the command-line editor](editor.md) and [locking the editor](secure-boot.md#locking-the-editor).
 
 ## `[discovery]`
 
@@ -278,7 +280,7 @@ sed -E 's/(^| )(initrd|BOOT_IMAGE)=[^ ]*//g' /proc/cmdline
 | `debug.serial` | boolean | `false` | Mirror the log to the serial port. |
 | `debug.log_file` | boolean | `false` | Reserved: write the log to `/EFI/catnip/catnip.log`. |
 | `debug.test_events` | boolean | `false` | Print `CATNIP:EVENT …` lines on serial, for the QEMU tests. |
-| `secure_boot.policy` | string | `"relaxed"` | Reserved for M8: `"relaxed"` or `"strict"`. |
+| `secure_boot.policy` | string | `"relaxed"` | With Secure Boot on: `"relaxed"` boots whatever the firmware or shim accepts; `"strict"` hides Linux entries and snapshots (their initramfs and command line are not signed) and turns the editor off. Without Secure Boot it changes nothing. See [Secure Boot](secure-boot.md#what-catnip-allows-under-secure-boot). |
 
 The log is always kept in memory: `L` or `F12` opens it. Put `[debug]` first in the file, so it still applies in safe mode.
 

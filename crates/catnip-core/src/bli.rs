@@ -38,6 +38,9 @@ pub const LOADER_FEATURES: &str = "LoaderFeatures";
 /// The path of the entry file a boot-counting rename just produced, for
 /// `systemd-bless-boot`.
 pub const LOADER_BOOT_COUNT_PATH: &str = "LoaderBootCountPath";
+/// The TPM 2.0's active PCR banks, as a hexadecimal bitmask of
+/// `EFI_TCG2_BOOT_HASH_ALG_*`; `0` without one.
+pub const LOADER_TPM2_ACTIVE_PCR_BANKS: &str = "LoaderTpm2ActivePcrBanks";
 
 /// Variables the OS sets and Catnip reads (non-volatile).
 pub const LOADER_ENTRY_DEFAULT: &str = "LoaderEntryDefault";
@@ -62,7 +65,9 @@ pub mod feature {
     pub const XBOOTLDR: u64 = 1 << 5;
     pub const SORT_KEY: u64 = 1 << 8;
     pub const SAVED_ENTRY: u64 = 1 << 9;
+    pub const SHIM_RETAIN_PROTOCOL: u64 = 1 << 12;
     pub const MENU_DISABLE: u64 = 1 << 13;
+    pub const TPM2_ACTIVE_PCR_BANKS: u64 = 1 << 18;
 
     /// Every feature Catnip has, with boot counting only when
     /// `boot.counting` turns it on.
@@ -75,7 +80,7 @@ pub mod feature {
             | XBOOTLDR
             | SORT_KEY
             | SAVED_ENTRY;
-        let all = all | MENU_DISABLE;
+        let all = all | SHIM_RETAIN_PROTOCOL | MENU_DISABLE | TPM2_ACTIVE_PCR_BANKS;
         if counting { all | BOOT_COUNTING } else { all }
     }
 
@@ -94,7 +99,11 @@ pub mod feature {
             (SORT_KEY, "sort-key"),
             (SAVED_ENTRY, "@saved"),
             (1 << 10, "devicetree"),
+            (1 << 11, "Secure Boot key enrollment"),
+            (SHIM_RETAIN_PROTOCOL, "ShimRetainProtocol"),
             (MENU_DISABLE, "menu-disabled"),
+            (1 << 14, "multi-profile UKIs"),
+            (TPM2_ACTIVE_PCR_BANKS, "TPM2 PCR banks"),
         ];
         NAMES.iter().filter(|(bit, _)| bits & bit != 0).map(|(_, name)| *name).collect()
     }
@@ -476,5 +485,7 @@ mod tests {
         assert_eq!(feature::supported(false) & feature::BOOT_COUNTING, 0);
         assert_ne!(feature::supported(true) & feature::BOOT_COUNTING, 0);
         assert!(feature::names(feature::supported(true)).contains(&"@saved"));
+        assert!(feature::names(feature::supported(false)).contains(&"TPM2 PCR banks"));
+        assert_eq!(feature::supported(false) & (1 << 18), 1 << 18, "bit 18 of the Boot Loader Interface");
     }
 }

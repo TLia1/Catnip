@@ -1,7 +1,8 @@
 //! Appending sections to a PE image, as `ukify` does to build a Unified
 //! Kernel Image. The QEMU tests turn a copy of Catnip into a "UKI" this
 //! way: the firmware still runs it (it is Catnip), and discovery reads the
-//! added `.osrel`, `.uname` and `.cmdline` sections.
+//! added `.osrel`, `.uname` and `.cmdline` sections. Signing
+//! ([`crate::secureboot`]) points the certificate table at a signature.
 
 use anyhow::{Result, bail};
 
@@ -97,6 +98,22 @@ pub fn add_sections(image: &[u8], sections: &[(&str, &[u8])]) -> Result<Vec<u8>>
     // The firmware ignores the checksum; a wrong one is worse than none.
     put_u32(&mut out, optional + 64, 0);
     Ok(out)
+}
+
+/// Points `image`'s certificate table (data directory 4) at `size` bytes
+/// at file offset `offset`, as signing does.
+pub fn set_certificate_table(image: &mut [u8], offset: u32, size: u32) -> Result<()> {
+    let pe = u32_at(image, 0x3c)? as usize;
+    if image.get(pe..pe + 4) != Some(b"PE\0\0") {
+        bail!("not a PE image");
+    }
+    let optional = pe + 4 + 20;
+    let directories = optional + if u16_at(image, optional)? == PE32_PLUS { 112 } else { 96 };
+    let entry = directories + SECURITY_DIRECTORY * 8;
+    u32_at(image, entry + 4)?;
+    put_u32(image, entry, offset);
+    put_u32(image, entry + 4, size);
+    Ok(())
 }
 
 #[cfg(test)]

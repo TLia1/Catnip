@@ -44,3 +44,12 @@ A BLS entry or UKI named `arch+3-0.conf` has three tries. Catnip renames it to `
 | --- | --- | --- |
 | `CatnipOverrides` | Command lines saved with Ctrl+S in the [editor](editor.md) | The editor; `catnipctl overrides` |
 | `LoaderEntryLastBooted` | The entry booted last, for `boot.default = "@saved"` | Catnip |
+
+## Secure Boot and TPM
+
+| Variable | Holds |
+| --- | --- |
+| `LoaderTpm2ActivePcrBanks` | The TPM 2.0's active PCR banks, as a hex bitmask of `EFI_TCG2_BOOT_HASH_ALG_*` (`6` is SHA-256 and SHA-384); `0` without a TPM. Catnip measures `catnip.toml` into PCR 5 and each command line it hands over into PCR 12 ([more](secure-boot.md#tpm-measurements)). |
+| `ShimRetainProtocol` | Set (to `1`, volatile, under shim's GUID) when an older shim started Catnip, so that shim keeps its protocol installed for the UKI stub Catnip starts. |
+
+`LoaderFeatures` says both: bit 12 (`ShimRetainProtocol`) and bit 18 (the active PCR banks are reported).

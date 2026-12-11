@@ -136,7 +136,8 @@ fn menu(problems: bool) -> Menu {
     menu_with(entries(), problems)
 }
 
-const ALL: Redraw = Redraw { all: true, selection: None, countdown: false, editor: false, snapshots: false };
+const ALL: Redraw =
+    Redraw { all: true, selection: None, countdown: false, editor: false, snapshots: false, password: false };
 
 fn themes() -> [Theme; 2] {
     [Theme::builtin("default-list").unwrap(), Theme::builtin("default-grid").unwrap()]
@@ -303,6 +304,54 @@ fn every_screen_of_both_themes_at_every_size() {
             gui.clear(&mut screen);
             assert!(screen.screen.pixels().iter().all(|&p| p == Color::BLACK.premul()));
         }
+    }
+}
+
+#[test]
+fn the_password_card_redraws_only_its_field() {
+    let hash = catnip_core::password::Hash::new(b"pw", b"saltsalt", 1000);
+    for theme in themes() {
+        let mut menu = Menu::new(
+            vec![linux("arch", "Arch Linux", "root=/dev/sda2 rw")],
+            Options {
+                default: Some(0),
+                editor: catnip_core::menu::EditorOptions {
+                    access: catnip_core::lockdown::EditorAccess::Password(hash.clone()),
+                    ..Default::default()
+                },
+                ..Options::default()
+            },
+        );
+        let (w, h) = (1280, 800);
+        let mut gui = gui(&theme, w, h, Scale::Factor(1.0), &menu);
+        let mut screen = Recorder::new(w, h).unwrap();
+        first(&mut gui, &mut menu, &mut screen);
+        let full = i64::from(w) * i64::from(h);
+        let update = menu.on_key(Key::Char('e'));
+        assert_eq!(menu.view(), &View::Password);
+        assert_eq!(step(&mut gui, &mut menu, &mut screen, update), full);
+        let accent = palette(&theme, "accent");
+        assert!(shows(gui.frame(), gui.password.field, accent), "{}: the caret", theme.id);
+        for c in "abc".chars() {
+            let update = menu.on_key(Key::Char(c));
+            let area = step(&mut gui, &mut menu, &mut screen, update);
+            assert!(area > 0 && area < full / 10, "{}: a key redraws {area} pixels", theme.id);
+        }
+        save(&alloc::format!("{}-password", theme.id), gui.frame());
+        let update = menu.on_key(Key::Enter);
+        assert!(update.password.is_some());
+        step(&mut gui, &mut menu, &mut screen, update);
+        let error = palette(&theme, "error");
+        assert!(shows(gui.frame(), gui.password.status, error), "{}: the wrong-password line", theme.id);
+        save(&alloc::format!("{}-password-wrong", theme.id), gui.frame());
+        // The wait ends: the status line changes on a tick.
+        let update = menu.on_tick(1000);
+        assert!(update.redraw.password);
+        let area = step(&mut gui, &mut menu, &mut screen, update);
+        assert!(area > 0 && area < full / 10);
+        let update = menu.on_key(Key::Escape);
+        assert_eq!(step(&mut gui, &mut menu, &mut screen, update), full);
+        assert_eq!(menu.view(), &View::Menu);
     }
 }
 

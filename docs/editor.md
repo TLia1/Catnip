@@ -54,11 +54,11 @@ The chips under the line come from `editor.presets` in `catnip.toml`, one parame
 
 ```toml
 [editor]
-mode = "enabled"           # "disabled" turns `E` off
+mode = "enabled"           # "disabled" turns `E` off, "password" asks for one
 presets = ["nomodeset", "systemd.unit=rescue.target", "systemd.unit=emergency.target"]
 ```
 
-`mode = "password"` arrives with the lockdown in M8; until then `password` disables the editor.
+Whoever can edit the command line can boot `init=/bin/sh`, so the editor can be locked: `mode = "password"` with a hash from `catnipctl password` asks for the password before the editor opens, and waits longer after each wrong one. Without `mode`, the editor is on without Secure Boot and off with it. See [locking the editor](secure-boot.md#locking-the-editor).
 
 ## Saved command lines
 

@@ -248,6 +248,44 @@ pub const PROBLEMS_TITLE: &str = "Problems   Up/Down PgUp/PgDn Home/End scroll  
 /// The last line of the error dialog.
 pub const ERROR_DISMISS: &str = "Press any key to return to the menu.";
 
+/// What the password prompt says. The field itself is drawn by each UI,
+/// one mask character per [`PasswordPrompt::typed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordPrompt {
+    pub title: String,
+    /// Under the title: what the password unlocks.
+    pub subtitle: String,
+    pub typed: usize,
+    /// Under the field: the wait after a wrong password, or how to go on.
+    pub status: (Tone, String),
+    pub hint: &'static str,
+}
+
+pub const PASSWORD_TITLE: &str = "Password required";
+pub const PASSWORD_HINT: &str = "Enter unlock   Backspace delete   Esc back";
+
+/// The password prompt's text, while it is open.
+#[must_use]
+pub fn password_prompt(menu: &Menu) -> Option<PasswordPrompt> {
+    let prompt = menu.password_prompt()?;
+    let what = match prompt.snapshot {
+        Some(snapshot) => format!("snapshot {} of {}", snapshot.number, prompt.entry.title),
+        None => prompt.entry.title.clone(),
+    };
+    let status = match (prompt.wait_secs, prompt.failures) {
+        (0, 0) => (Tone::Muted, String::from("Type the password, then press Enter.")),
+        (0, _) => (Tone::Warning, String::from("Wrong password. Try again.")),
+        (secs, _) => (Tone::Error, format!("Wrong password. Wait {secs} s.")),
+    };
+    Some(PasswordPrompt {
+        title: String::from(PASSWORD_TITLE),
+        subtitle: format!("The command-line editor for {what} is locked."),
+        typed: prompt.typed,
+        status,
+        hint: PASSWORD_HINT,
+    })
+}
+
 /// The editor's rows on a grid of character cells, and which part of each
 /// field is scrolled into view.
 ///
@@ -489,6 +527,38 @@ mod tests {
         assert!(rows.iter().any(|r| text(r).starts_with("[ ] nomodeset")));
         assert!(rows.iter().any(|r| text(r).starts_with("! `nomodset`: did you mean `nomodeset`?")));
         assert!(text(&rows[19]).starts_with("Enter boot"));
+    }
+
+    #[test]
+    fn password_prompt_text() {
+        let hash = crate::password::Hash::new(b"pw", b"saltsalt", 1000);
+        let editor = crate::menu::EditorOptions {
+            access: crate::lockdown::EditorAccess::Password(hash),
+            ..crate::menu::EditorOptions::default()
+        };
+        let mut menu = Menu::new(alloc::vec![linux()], Options { default: Some(0), editor, ..Options::default() });
+        assert!(hints(&menu).contains("E edit"), "the editor is one password away");
+        assert_eq!(password_prompt(&menu), None);
+        menu.on_key(crate::key::Key::Char('e'));
+        let prompt = password_prompt(&menu).unwrap();
+        assert_eq!(prompt.title, PASSWORD_TITLE);
+        assert_eq!(prompt.subtitle, "The command-line editor for Arch Linux is locked.");
+        assert_eq!(prompt.status, (Tone::Muted, "Type the password, then press Enter.".into()));
+        for c in "nope".chars() {
+            menu.on_key(crate::key::Key::Char(c));
+        }
+        assert_eq!(password_prompt(&menu).unwrap().typed, 4);
+        menu.on_key(crate::key::Key::Enter);
+        assert_eq!(password_prompt(&menu).unwrap().status, (Tone::Error, "Wrong password. Wait 1 s.".into()));
+        menu.on_tick(1000);
+        assert_eq!(password_prompt(&menu).unwrap().status, (Tone::Warning, "Wrong password. Try again.".into()));
+
+        let off = crate::menu::EditorOptions {
+            access: crate::lockdown::EditorAccess::Off(crate::lockdown::Off::Disabled),
+            ..crate::menu::EditorOptions::default()
+        };
+        let menu = Menu::new(alloc::vec![linux()], Options { default: Some(0), editor: off, ..Options::default() });
+        assert!(!hints(&menu).contains("edit"), "{}", hints(&menu));
     }
 
     fn snapshot_menu(count: u64) -> Menu {

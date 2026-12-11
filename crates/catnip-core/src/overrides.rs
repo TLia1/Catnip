@@ -46,6 +46,9 @@ impl fmt::Display for TooBig {
 impl Overrides {
     /// Reads the variable's contents. Lines that make no sense are
     /// skipped: a damaged variable loses those overrides, nothing more.
+    /// Command lines are cleaned as [`Overrides::set`] cleans them, so no
+    /// control character written by the OS reaches a kernel, and what is
+    /// read writes back the same (`lines` drops a line's last `\r`).
     #[must_use]
     pub fn parse(data: &[u8]) -> Self {
         let text = String::from_utf8_lossy(data);
@@ -58,7 +61,7 @@ impl Overrides {
             if let Some((id, cmdline)) = line.split_once('\t')
                 && valid_id(id)
             {
-                out.put(id, cmdline);
+                out.put(id, &clean(cmdline));
             }
         }
         out
@@ -218,6 +221,16 @@ mod tests {
         assert_eq!(back.get("lts"), Some(""));
         assert!(Overrides::parse(b"something else\narch\tx").is_empty());
         assert_eq!(Overrides::parse(b"catnip-overrides 1\nno tab\n\tempty id\nok\tline").len(), 1);
+    }
+
+    #[test]
+    fn parse_cleans_what_the_os_wrote() {
+        // Found by fuzzing: `lines` drops a line's last `\r`, so a command
+        // line ending in `\r` lost one on every write and read.
+        let o = Overrides::parse(b"catnip-overrides 1\nlts\t\r\r\r\narch\t\0root=/x\x7fquiet\r\n");
+        assert_eq!(o.get("lts"), Some(""));
+        assert_eq!(o.get("arch"), Some("root=/x quiet"));
+        assert_eq!(Overrides::parse(&o.to_bytes()), o);
     }
 
     #[test]

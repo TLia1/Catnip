@@ -14,17 +14,25 @@ Commands that look at the ESP find it among `/efi`, `/boot` and `/boot/efi`, or 
 | [`overrides`](#overrides) | List, clear or promote command lines saved from the editor |
 | [`snapshots`](#snapshots) | Sync, capture, list or clean up the snapshots Catnip boots |
 | [`rollback`](#rollback) | Make a snapshot the system again |
+| [`password`](#password) | Hash a password for the editor's lockdown |
 
 ## `install` and `update`
 
 ```text
 catnipctl install [--esp DIR] [--source FILE] [--removable] [--set-first | --bootnext] [--no-nvram]
-catnipctl update  [--esp DIR] [--source FILE] [--force]
+                  [--sign | --no-sign] [--shim FILE]
+catnipctl update  [--esp DIR] [--source FILE] [--force] [--sign | --no-sign]
 ```
 
 `install` copies the bootloader to `ESP/EFI/catnip/catnipx64.efi` and the bundled themes to `ESP/EFI/catnip/themes` (only files that are missing), then creates or updates the "Catnip" boot entry, at the end of the boot order. See [installing.md](installing.md) for the options.
 
-`update` replaces `catnipx64.efi` on the ESP when the packaged one is newer, and `EFI/BOOT/BOOTX64.EFI` too if that is a copy of Catnip. It does nothing when Catnip is not on the ESP, or when no ESP is mounted. The package's pacman hook runs it after every upgrade. `--force` also installs an older or equal version.
+`update` replaces `catnipx64.efi` on the ESP when the packaged one is newer, and `EFI/BOOT/BOOTX64.EFI` (or `EFI/BOOT/grubx64.efi` behind shim) too if that is a copy of Catnip. It does nothing when Catnip is not on the ESP, or when no ESP is mounted. The package's pacman hook runs it after every upgrade. `--force` also installs an older or equal version. Catnip is compared by its Authenticode hash, which leaves the signature out, so a signed copy of the packaged version counts as up to date.
+
+On aarch64 the names are `catnipaa64.efi` and `BOOTAA64.EFI`.
+
+When [sbctl](https://github.com/Foxboron/sbctl) is installed and has keys, both sign the copy they write with `sbctl sign` before it replaces the old one, and `update` signs an installed copy of the packaged version that is not signed yet. `--sign` fails if sbctl has no keys; `--no-sign` never signs. With Secure Boot on and nothing signed, they warn: the firmware would refuse Catnip at the next boot.
+
+`--shim FILE` installs a signed shim (and MokManager, from the same folder) as `ESP/EFI/catnip/shimx64.efi`, and points the boot entry at it, with Catnip's path as its load option. See [Secure Boot](secure-boot.md).
 
 ## `status`
 
@@ -32,7 +40,7 @@ catnipctl update  [--esp DIR] [--source FILE] [--force]
 catnipctl status [--esp DIR] [--xbootldr DIR]
 ```
 
-The ESP and the Catnip installed on it, Secure Boot, the Boot Loader Interface variables from the last boot (which entry, from where, how long each step took), saved command lines, and the menu the next boot will show.
+The ESP and the Catnip installed on it (its version, whether it is signed, its SBAT generation, and shim in front of it), Secure Boot and setup mode, the Boot Loader Interface variables from the last boot (which entry, from where, how long each step took, the TPM's active PCR banks), saved command lines, and the menu the next boot will show.
 
 ## `check`
 
@@ -90,3 +98,19 @@ Makes snapshot `NUMBER` the system its entry boots, and copies the kernel and in
 | Variable | Does |
 | --- | --- |
 | `CATNIP_EFIVARS` | Read and write EFI variables in this folder instead of `/sys/firmware/efi/efivars`, for tests |
+
+## `password`
+
+```text
+catnipctl password [--stdin] [--iterations N]
+```
+
+Asks for a password twice, without echoing it, and prints the lines for `catnip.toml` that put the command-line editor behind it:
+
+```toml
+[editor]
+mode = "password"
+password = "$pbkdf2-sha256$600000$…"
+```
+
+The hash is PBKDF2-HMAC-SHA256 with 16 random bytes of salt, in passlib's format; the password is written nowhere. `--stdin` reads it from the first line of standard input, once, for scripts. `--iterations` sets the work factor (default 600 000, at least 1 000): more is slower to guess, and slower to check at the menu. It warns about characters a firmware keyboard may not be able to type. See [locking the editor](secure-boot.md#locking-the-editor).

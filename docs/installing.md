@@ -12,8 +12,8 @@ Catnip is two programs: the bootloader, `catnipx64.efi`, which lives on the ESP,
 
 ## Before you start
 
-- A UEFI machine, booted in UEFI mode (`/sys/firmware/efi` exists), x86_64.
-- Secure Boot off. Signing comes in M8.
+- A UEFI machine, booted in UEFI mode (`/sys/firmware/efi` exists), x86_64 or aarch64.
+- Secure Boot off, or set up with your own keys or shim: see [Secure Boot](secure-boot.md). `catnipctl install` signs Catnip when sbctl has keys.
 - Kernels on a FAT volume: the ESP (Arch's layout with the ESP at `/boot`) or an XBOOTLDR partition. BLS entries written by `kernel-install` or for systemd-boot are picked up as they are.
 - The ESP mounted at `/efi`, `/boot` or `/boot/efi`, or pass `--esp DIR` to `catnipctl`.
 

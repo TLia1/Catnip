@@ -513,8 +513,8 @@ None of these checks blocks booting; each one is a warning line under the editor
 Anyone who can edit the command line can boot `init=/bin/sh`, so `editor.mode` controls it:
 
 - `enabled`: the default without Secure Boot.
-- `disabled`: the `e` key does nothing and the hint is hidden.
-- `password`: asks for a password hashed in `catnip.toml` (PBKDF2-SHA256 or Argon2id), compared in constant time, with a growing delay after each failure.
+- `disabled`: the `e` key does nothing and the hint is hidden. With Secure Boot on and `editor.mode` unset, this is the default.
+- `password`: asks for a password hashed in `catnip.toml` (PBKDF2-HMAC-SHA256 in passlib's `$pbkdf2-sha256$` format, made by `catnipctl password`), compared in constant time, with a growing delay after each failure (1, 2, 4, 8, 16, then 30 s; keys typed while it waits are dropped). The editor stays unlocked until the next boot. Argon2id was the other candidate; PBKDF2 won because it needs no memory-hard allocation at boot and fits in a page of `no_std` code on top of the SHA-256 Catnip already has.
 
 A password in a config file on an unencrypted ESP only stops casual users: anyone with physical access can edit the ESP from another OS. Real protection needs Secure Boot, UKIs and TPM-bound disk encryption (see [Security](#security)).
 
@@ -898,6 +898,12 @@ Catnip supports Secure Boot by being signed itself and by booting only images th
 
 Under Secure Boot, `LoadImage` checks `db`/`dbx` automatically, including for images loaded from a memory buffer.
 
+How it is built (M8):
+
+- `catnipctl install` and `update` sign the copy they write with `sbctl sign` when sbctl has keys (`--sign` makes it mandatory, `--no-sign` skips it), on a temporary file renamed into place, so the ESP never holds an unsigned Catnip on a machine that needs a signed one. `update` compares Authenticode hashes, which leave the signature out.
+- The `.sbat` section is a `#[link_section]` static (`crates/catnip-efi/src/sbat.rs`): the SBAT header, `catnip,<generation>,Catnip,catnip,<version>,<url>`, and a distribution's line from `CATNIP_SBAT_VENDOR` at build time. `cargo xtask build` fails without it.
+- Behind shim 16 and later, which installs `SHIM_IMAGE_LOADER` and replaces `LoadImage`, Catnip has nothing to do. Behind an older shim (`SHIM_LOCK` only), Catnip hooks the firmware's Security and Security2 architectural protocols around its own `LoadImage` calls: the firmware's handler runs first (so its verification and its PCR 4 measurement always happen), and only when it refuses does shim's `Verify` get the buffer. Catnip also sets `ShimRetainProtocol`. `catnipctl install --shim FILE` installs shim and MokManager next to Catnip and points the NVRAM entry at shim, with Catnip's path as its load option.
+
 ### Policy under Secure Boot
 
 `secure_boot.policy` in `catnip.toml` sets what is allowed when Secure Boot is on:
@@ -913,6 +919,7 @@ The gap in `relaxed` is the classic one: the kernel is signed, but the initrd an
 
 - Measure what Catnip feeds the OS into TPM PCRs through `EFI_TCG2_PROTOCOL.HashLogExtendEvent`: the command line actually used, and the config file.
 - Choose PCRs following the UAPI Linux TPM PCR Registry so `systemd-cryptenroll` policies behave as on systemd-boot. The kernel stub measures initrds served through LoadFile2 itself.
+- As built: `catnip.toml`, as read, goes into PCR 5 (boot loader configuration) before anything acts on it; the command line handed to a Linux kernel or an EFI application, as the UTF-16 string with its NUL that goes into `LoadOptions`, goes into PCR 12, as systemd-boot does for Type #1 entries. Both are `EV_IPL` events, described by the path and by the string. UKIs are left to their stub (PCRs 11 and 12), images to the firmware (PCR 4). `LoaderTpm2ActivePcrBanks` publishes the active banks; without a TPM nothing is measured.
 - The payoff: a disk sealed to these PCRs unlocks automatically only when nobody tampered with the command line.
 
 ### Hygiene
@@ -990,13 +997,14 @@ Install safety: `install` adds Catnip as an extra NVRAM entry at the end of the 
 
 - `cargo xtask build [--release] [--arch x86_64|aarch64]`
 - `cargo xtask run`: builds a FAT ESP image (with the `fatfs` crate, no root needed) and starts QEMU with OVMF and serial on stdio.
-- `cargo xtask run --secureboot`: OVMF with test keys enrolled, binary signed with those keys.
+- `cargo xtask run --secureboot`: OVMF with test keys enrolled, binary signed with those keys. The key comes from `openssl`; the Authenticode signature and the enrolled variable store are built by xtask itself (`xtask/src/secureboot.rs`), so no sbsigntools or virt-firmware is needed.
+- `cargo xtask release [--check]`: both bootloaders and `catnipctl`, reproducibly, with `SHA256SUMS`; `--check` builds twice and compares.
 - `cargo xtask disk`: builds a test disk with a btrfs root and snapper snapshots for snapshot tests.
 - `cargo xtask test`: unit, golden-image and QEMU integration tests.
 
 ### Packaging
 
-- First an AUR package `catnip-git`, then tagged `catnip` releases.
+- First an AUR package `catnip-git`, then tagged `catnip` releases (`packaging/aur/catnip`, from the tag's tarball; the release page carries the reproducible binaries and their checksums). Both build for x86_64 and aarch64.
 - Files: `/usr/lib/catnip/catnipx64.efi`, `/usr/share/catnip/themes/`, `/usr/bin/catnipctl`, the pacman hooks, the mkinitcpio hook and the dracut module.
 - Packages never touch the ESP; only `catnipctl install` and `update` do.
 
@@ -1021,7 +1029,7 @@ Most bugs should be caught on the host in milliseconds, a smaller set in QEMU in
 
 ### Real hardware
 
-- Keep a list of machines and firmware versions, plus a quirks file noting what each needed.
+- Keep a list of machines and firmware versions, plus a quirks file noting what each needed: [hardware.md](hardware.md) holds both, with the checklist each machine goes through.
 - Cover at least a recent laptop, an older UEFI desktop and a HiDPI panel.
 - During development, install Catnip as an extra NVRAM entry or on a USB stick. Keep the existing bootloader as the default until M7, and keep a rescue USB at hand.
 

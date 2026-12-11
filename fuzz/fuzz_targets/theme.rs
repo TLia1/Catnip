@@ -38,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
     let mut menu = Menu::new(entries(), Options { default: Some(0), timeout_ms: Some(3000), ..Options::default() });
     let Ok(mut gui) = Gui::new(w, h, &loaded.theme, scale, &files, menu.entries()) else { return };
     let mut screen = Recorder::new(w, h).unwrap();
-    let all = Redraw { all: true, selection: None, countdown: false, editor: false };
+    let all = Redraw { all: true, ..Redraw::default() };
     gui.draw(&mut menu, all, &mut screen);
     for key in [Key::Right, Key::Down, Key::Left, Key::Up, Key::End, Key::PageUp, Key::Char('p'), Key::Escape] {
         let update = menu.on_key(key);

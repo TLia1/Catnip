@@ -259,6 +259,103 @@ impl Gui {
     }
 }
 
+/// Where the password card's live parts are, from the last full draw.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PasswordCard {
+    /// The inside of the field, where the mask characters go.
+    pub field: Rect,
+    /// The line under the field.
+    pub status: Rect,
+}
+
+impl Gui {
+    /// The password prompt: a card in the middle of the screen with the
+    /// field, drawn whole when `fresh`; otherwise only the field and the
+    /// status line, which are all a key or the wait changes.
+    pub(super) fn draw_password(&mut self, menu: &Menu, fresh: bool) {
+        let Some(prompt) = present::password_prompt(menu) else { return };
+        if fresh {
+            self.password_base(&prompt);
+        }
+        let card = self.password;
+        let caret_w = self.scene.s(2).max(1);
+        let scene = &mut self.scene;
+        let (pal, faces) = (scene.pal, scene.faces.clone());
+        // Both live regions are restored from the base and marked dirty;
+        // each is then drawn under its own clip.
+        let canvas = if fresh {
+            self.comp.begin(self.comp.bounds())
+        } else {
+            self.comp.begin(card.field);
+            self.comp.begin(card.status)
+        };
+        let fonts = &mut scene.fonts;
+        // The field: one bullet per character typed, the last ones if they
+        // do not all fit, then a caret.
+        canvas.set_clip(card.field);
+        let metrics = fonts.metrics(faces.body);
+        let baseline = card.field.y + (card.field.h - metrics.height()) / 2 + metrics.ascent;
+        let bullet = fonts.advance(faces.body, '\u{2022}').max(64);
+        let room = ((card.field.w * 64 / bullet) as usize).saturating_sub(1);
+        let mask: alloc::string::String = core::iter::repeat_n('\u{2022}', prompt.typed.min(room)).collect();
+        let end = fonts.draw(canvas, faces.body, card.field.x, baseline, &mask, pal.strong);
+        let caret = Rect::new(card.field.x + end + 2, baseline - metrics.ascent, caret_w, metrics.height());
+        canvas.fill(caret, pal.accent);
+        canvas.set_clip(card.status);
+        let metrics = fonts.metrics(faces.body);
+        let (tone, text) = &prompt.status;
+        let text = fonts.ellipsize(faces.body, text, card.status.w);
+        fonts.draw(canvas, faces.body, card.status.x, card.status.y + metrics.ascent, &text, tone_color(&pal, *tone));
+    }
+
+    /// The password card's static parts, into the base layer.
+    fn password_base(&mut self, prompt: &present::PasswordPrompt) {
+        self.base = Some(Screen::Password);
+        let full = self.comp.bounds();
+        let m = self.margin();
+        let s = |v| self.scene.s(v);
+        let w = s(640).min(full.w - 2 * m);
+        let (pad, gap, inner) = (s(28), s(14), s(10));
+        let (stripe, radius, border, field_radius) = (s(4), s(14), s(1).max(1), s(8));
+        let scene = &mut self.scene;
+        let (pal, faces) = (scene.pal, scene.faces.clone());
+        let title_h = scene.fonts.metrics(faces.title).height();
+        let body_h = scene.fonts.metrics(faces.body).height();
+        let small_h = scene.fonts.metrics(faces.small).height();
+        let subtitle = scene.fonts.wrap(faces.body, &prompt.subtitle, w - 2 * pad);
+        let field_h = body_h + 2 * inner;
+        let h = 2 * pad + title_h + gap + subtitle.len() as i32 * body_h + gap + field_h + gap + body_h + gap + small_h;
+        let card = Rect::new((full.w - w) / 2, (full.h - h).max(0) / 2, w, h);
+        let below = scene.backdrop.gradient(full);
+        let canvas = self.comp.base();
+        scene.paint_background(canvas);
+        match &below {
+            Some(g) => canvas.fill_rounded_over(card, radius, pal.surface, g),
+            None => canvas.fill_rounded(card, radius, pal.surface),
+        }
+        canvas.stroke_rounded(card, radius, border, pal.border);
+        canvas.fill(Rect::new(card.x + radius, card.y + border, card.w - 2 * radius, stripe), pal.accent);
+        let fonts = &mut scene.fonts;
+        let (x, mut y) = (card.x + pad, card.y + pad);
+        let title = fonts.ellipsize(faces.title, &prompt.title, w - 2 * pad);
+        fonts.draw(canvas, faces.title, x, y + fonts.metrics(faces.title).ascent, &title, pal.strong);
+        y += title_h + gap;
+        for line in &subtitle {
+            fonts.draw(canvas, faces.body, x, y + fonts.metrics(faces.body).ascent, line, pal.text);
+            y += body_h;
+        }
+        y += gap;
+        let field = Rect::new(x, y, w - 2 * pad, field_h);
+        canvas.fill_rounded(field, field_radius, pal.border.with_opacity(35));
+        canvas.stroke_rounded(field, field_radius, border, pal.accent);
+        y += field_h + gap;
+        let status = Rect::new(x, y, w - 2 * pad, body_h);
+        y += body_h + gap;
+        fonts.draw(canvas, faces.small, x, y + fonts.metrics(faces.small).ascent, prompt.hint, pal.muted);
+        self.password = PasswordCard { field: field.inset(inner), status };
+    }
+}
+
 /// The palette colour of a tone.
 fn tone_color(pal: &Pal, tone: Tone) -> crate::color::Color {
     match tone {

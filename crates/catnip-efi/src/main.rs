@@ -20,6 +20,12 @@
 //! and the `d` key's default in NVRAM, and with `boot.counting` renames a
 //! boot-counted entry before booting it.
 //!
+//! Hardening (M8): a `.sbat` section for shim ([`sbat`]), kernels checked
+//! through shim's protocol when shim started Catnip ([`shim`]), the
+//! editor's lockdown and `secure_boot.policy`
+//! ([`catnip_core::lockdown`]), and TPM measurements of the configuration
+//! and of each command line handed over ([`tpm`]).
+//!
 //! On the host this crate compiles to a stub, so workspace-wide `cargo test`
 //! and `cargo clippy` keep working. Build the real thing with
 //! `cargo xtask build`.
@@ -44,11 +50,17 @@ mod logger;
 #[cfg(target_os = "uefi")]
 mod panic;
 #[cfg(target_os = "uefi")]
+mod sbat;
+#[cfg(target_os = "uefi")]
 mod screen;
+#[cfg(target_os = "uefi")]
+mod shim;
 #[cfg(target_os = "uefi")]
 mod sync;
 #[cfg(target_os = "uefi")]
 mod theme_files;
+#[cfg(target_os = "uefi")]
+mod tpm;
 #[cfg(target_os = "uefi")]
 mod tui;
 #[cfg(target_os = "uefi")]
@@ -70,14 +82,15 @@ mod app {
     use alloc::vec::Vec;
 
     use catnip_core::bli::{self, EntryVars, TimeoutVar};
-    use catnip_core::config::{self, DefaultEntry, EditorMode, Loaded};
+    use catnip_core::config::{self, DefaultEntry, Loaded};
     use catnip_core::diag::Problem;
     use catnip_core::discover::{self, Context};
     use catnip_core::editor::{self, Field};
     use catnip_core::entry::{EfiPath, Entry, EntryKind};
-    use catnip_core::menu::{self, EditorEvent, Menu, Redraw, SnapshotEvent, Start, Update};
+    use catnip_core::lockdown::{self, EditorAccess};
+    use catnip_core::menu::{self, EditorEvent, Menu, PasswordEvent, Redraw, SnapshotEvent, Start, Update};
     use catnip_core::overrides::Overrides;
-    use catnip_core::present;
+    use catnip_core::{measure, present};
     use log::{info, warn};
     use uefi::proto::loaded_image::LoadedImage;
     use uefi::runtime::{self, VariableVendor};
@@ -85,10 +98,11 @@ mod app {
 
     use crate::gop::Gop;
     use crate::input::{self, Event, Events, TICK};
+    use crate::shim::{self, Shim};
     use crate::tui::Tui;
     use crate::vars::{self, Ns};
     use crate::volume::{self, FileError};
-    use crate::{boot as boot_paths, clock, logger};
+    use crate::{boot as boot_paths, clock, logger, tpm};
 
     /// `catnipctl update` finds the version of an installed Catnip by this.
     /// `efi_main` touches it, or the linker would drop it.
@@ -124,8 +138,29 @@ mod app {
         info!("clock: {} ticks/us", clock::ticks_per_us());
 
         let esp = volume::esp();
-        let Loaded { config, mut problems, safe_mode } = load_config(esp);
+        let (Loaded { config, mut problems, safe_mode }, config_text) = load_config(esp);
         logger::configure(config.debug.serial, config.debug.test_events);
+        // DESIGN.md, TPM measurements: the configuration that decides
+        // what boots goes into PCR 5, as read, before anything acts on it.
+        tpm::init();
+        if let Some(text) = &config_text {
+            tpm::measure(
+                measure::PCR_LOADER_CONFIG,
+                text.as_bytes(),
+                &measure::utf16z(EfiPath::from_bls(config::PATH).as_str()),
+                "config",
+            );
+        }
+        let shim = shim::detect();
+        logger::test_event(&format!(
+            "security secure-boot={secure_boot} policy={} shim={}",
+            config.secure_boot.policy,
+            match shim {
+                Shim::None => "none",
+                Shim::Loader => "loader",
+                Shim::Lock => "lock",
+            }
+        ));
         info!(
             "serial log: {}",
             match (logger::has_serial(), config.debug.serial) {
@@ -147,6 +182,11 @@ mod app {
         let mut found = discover::discover(&volume::Volumes, &context);
         problems.extend(found.problems);
         let mut overrides = load_overrides(&mut found.entries);
+        problems.extend(lockdown::apply_policy(
+            &mut found.entries,
+            config.secure_boot.policy,
+            secure_boot == "enabled",
+        ));
         publish(&image, &config, &found.entries, init_us);
 
         // The OS's say over this boot (DESIGN.md, Default entry resolution):
@@ -198,6 +238,20 @@ mod app {
         } else {
             "problems"
         };
+        let access = lockdown::editor_access(&config, secure_boot == "enabled");
+        match &access {
+            EditorAccess::Open => info!("editor: enabled"),
+            EditorAccess::Password(_) => info!("editor: behind a password"),
+            EditorAccess::Off(why) => info!("editor: off ({why})"),
+        }
+        logger::test_event(&format!(
+            "editor-access {}",
+            match &access {
+                EditorAccess::Open => "open",
+                EditorAccess::Password(_) => "password",
+                EditorAccess::Off(_) => "off",
+            }
+        ));
         let options = menu::Options {
             default: chosen.index,
             timeout_ms: timing.timeout.as_ms(),
@@ -205,7 +259,7 @@ mod app {
             problems,
             safe_mode,
             editor: menu::EditorOptions {
-                enabled: config.editor.mode == EditorMode::Enabled,
+                access,
                 presets: config.editor.presets.clone(),
                 secure_boot: secure_boot == "enabled",
             },
@@ -245,7 +299,13 @@ mod app {
                     let ui = shown(&mut ui, &mut menu, &setup);
                     let (update, key_at) = match events.wait() {
                         Event::Key(key) => {
-                            logger::test_event(&format!("key {}", key.name()));
+                            // What is typed at the password prompt is never
+                            // logged, not even for the tests.
+                            if *menu.view() == menu::View::Password {
+                                logger::test_event("key (password field)");
+                            } else {
+                                logger::test_event(&format!("key {}", key.name()));
+                            }
                             let at = clock::now_us();
                             (menu.on_key(key), Some(at))
                         }
@@ -274,7 +334,7 @@ mod app {
                 ui.before_boot();
             }
             events.pause();
-            let failure = boot_paths::boot(&entry);
+            let failure = boot_paths::boot(&entry, shim);
             events.resume();
             warn!("booting {} failed: {} ({})", entry.id, failure.summary, failure.status);
             logger::test_event(&format!("boot-failed id={} status={}", entry.id, failure.status));
@@ -394,6 +454,23 @@ mod app {
             logger::test_event(&format!("select id={}", entry.id));
         }
         let id = menu.selected_entry().map_or("?", |e| e.id.as_str());
+        // Never the password itself, nor its length (DESIGN.md, Hygiene).
+        match update.password {
+            Some(PasswordEvent::Opened) => {
+                info!("the editor of {id} asks for the password");
+                logger::test_event(&format!("password-prompt id={id}"));
+            }
+            Some(PasswordEvent::Wrong { failures, wait_ms }) => {
+                warn!("wrong editor password ({failures} so far): waiting {wait_ms} ms");
+                logger::test_event(&format!("password-wrong failures={failures} wait={wait_ms}"));
+            }
+            Some(PasswordEvent::Unlocked) => {
+                info!("editor unlocked");
+                logger::test_event("password-ok");
+            }
+            Some(PasswordEvent::Cancelled) => logger::test_event("password-cancel"),
+            None => {}
+        }
         match update.editor {
             Some(EditorEvent::Opened) => {
                 if let Some(editor) = menu.editor() {
@@ -579,28 +656,29 @@ mod app {
         }
     }
 
-    /// `catnip.toml` from the ESP. Missing, it is the built-in defaults;
-    /// unreadable or invalid, safe mode with a problem saying why.
-    fn load_config(esp: Option<Handle>) -> Loaded {
+    /// `catnip.toml` from the ESP, and its text to measure. Missing, it is
+    /// the built-in defaults; unreadable or invalid, safe mode with a
+    /// problem saying why.
+    fn load_config(esp: Option<Handle>) -> (Loaded, Option<String>) {
         let path = EfiPath::from_bls(config::PATH);
         let Some(esp) = esp else {
             warn!("cannot find the volume Catnip was loaded from; using the built-in defaults");
-            return config::load("");
+            return (config::load(""), None);
         };
         match volume::read_text(esp, &path, config::MAX_SIZE) {
             Ok(text) => {
                 info!("configuration: {path}");
-                config::load(&text)
+                (config::load(&text), Some(text))
             }
             Err(FileError::Firmware(Status::NOT_FOUND)) => {
                 info!("no {path}; using the built-in defaults");
-                config::load("")
+                (config::load(""), None)
             }
             Err(e) => {
                 let mut loaded = config::load("");
                 loaded.safe_mode = true;
                 loaded.problems.push(Problem::error(config::FILE, None, format!("cannot be read: {e}")));
-                loaded
+                (loaded, None)
             }
         }
     }

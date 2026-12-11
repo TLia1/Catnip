@@ -8,6 +8,11 @@
 //! of `BootOrder`, which leaves the machine booting what it booted before;
 //! `--set-first` puts it first, which makes Catnip the boot loader, and
 //! `--bootnext` boots it once.
+//!
+//! For Secure Boot (DESIGN.md, Secure Boot paths), the copy on the ESP is
+//! signed with sbctl's keys when sbctl has some ([`crate::sign`]), and
+//! `--shim` installs shim in front of Catnip: the boot entry then starts
+//! shim, with Catnip's path as its load option.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,15 +22,34 @@ use catnip_core::guid::Guid;
 use catnip_core::version;
 
 use crate::efivars::{Efivars, GLOBAL_GUID};
+use crate::sign::{self, Mode};
 use crate::volumes;
 
 /// Where the package puts the bootloader and the themes.
 pub const PACKAGED_DIR: &str = "/usr/lib/catnip";
 pub const PACKAGED_THEMES: &str = "/usr/share/catnip/themes";
-/// The bootloader's name and folder on the ESP.
-pub const EFI_NAME: &str = "catnipx64.efi";
+/// The bootloader's name and folder on the ESP, and the names firmware
+/// and shim look for, for the architecture catnipctl was built for.
+#[cfg(not(target_arch = "aarch64"))]
+mod names {
+    pub const EFI_NAME: &str = "catnipx64.efi";
+    pub const REMOVABLE: &str = "EFI/BOOT/BOOTX64.EFI";
+    pub const SHIM: &str = "shimx64.efi";
+    pub const MOK_MANAGER: &str = "mmx64.efi";
+    /// What shim starts when its load options name nothing.
+    pub const SHIM_DEFAULT: &str = "grubx64.efi";
+}
+#[cfg(target_arch = "aarch64")]
+mod names {
+    pub const EFI_NAME: &str = "catnipaa64.efi";
+    pub const REMOVABLE: &str = "EFI/BOOT/BOOTAA64.EFI";
+    pub const SHIM: &str = "shimaa64.efi";
+    pub const MOK_MANAGER: &str = "mmaa64.efi";
+    pub const SHIM_DEFAULT: &str = "grubaa64.efi";
+}
+use names::REMOVABLE;
+pub use names::{EFI_NAME, MOK_MANAGER, SHIM, SHIM_DEFAULT};
 pub const ESP_DIR: &str = "EFI/catnip";
-const REMOVABLE: &str = "EFI/BOOT/BOOTX64.EFI";
 const LABEL: &str = "Catnip";
 /// The marker `catnip-efi` carries, followed by its version and a NUL.
 const VERSION_MARKER: &[u8] = b"catnip-version:";
@@ -33,11 +57,15 @@ const VERSION_MARKER: &[u8] = b"catnip-version:";
 pub const INSTALL_USAGE: &str = "\
 usage: catnipctl install [--esp DIR] [--source FILE] [--removable]
                          [--set-first | --bootnext] [--no-nvram]
+                         [--sign | --no-sign] [--shim FILE]
 
 Copies the bootloader to ESP/EFI/catnip/catnipx64.efi (and the bundled themes
 to ESP/EFI/catnip/themes, when missing), then creates or updates the NVRAM
 boot entry \"Catnip\". The entry goes at the end of the boot order: the
 current boot loader stays the default until you choose otherwise.
+
+When sbctl is installed and has keys, the copy is signed with them
+(`sbctl sign`) before it replaces the old one.
 
   --esp DIR      the ESP's mount point (default: found among /efi, /boot,
                  /boot/efi)
@@ -48,14 +76,25 @@ current boot loader stays the default until you choose otherwise.
                  loader
   --bootnext     boot Catnip on the next boot only (BootNext), to try it
   --no-nvram     copy the files only
+  --sign         sign with sbctl, or fail if sbctl has no keys
+  --no-sign      never sign
+  --shim FILE    install FILE (a signed shimx64.efi) as
+                 ESP/EFI/catnip/shimx64.efi, with MokManager from the same
+                 folder, and boot Catnip through it; with --removable, shim
+                 becomes BOOTX64.EFI and Catnip EFI/BOOT/grubx64.efi
 ";
 
 pub const UPDATE_USAGE: &str = "\
 usage: catnipctl update [--esp DIR] [--source FILE] [--force]
+                        [--sign | --no-sign]
 
 Replaces ESP/EFI/catnip/catnipx64.efi with the packaged one when that is
-newer, and EFI/BOOT/BOOTX64.EFI too if it is a copy of Catnip. The package's
-pacman hook runs this. --force also installs an older or equal version.
+newer, and the removable copy too (EFI/BOOT/BOOTX64.EFI, or grubx64.efi
+behind shim) if it is a copy of Catnip. The package's pacman hook runs this.
+--force also installs an older or equal version.
+
+When sbctl has keys, the new copy is signed with them (as with install), and
+an installed copy of this same version that is not signed yet gets signed.
 ";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -67,6 +106,8 @@ pub struct Options {
     pub bootnext: bool,
     pub no_nvram: bool,
     pub force: bool,
+    pub sign: Mode,
+    pub shim: Option<PathBuf>,
 }
 
 impl Options {
@@ -84,6 +125,10 @@ impl Options {
                 ("--esp", _) => options.esp = Some(value()?.into()),
                 ("--source", _) => options.source = Some(value()?.into()),
                 ("--force", true) => options.force = true,
+                ("--sign", _) if options.sign != Mode::Never => options.sign = Mode::Always,
+                ("--no-sign", _) if options.sign != Mode::Always => options.sign = Mode::Never,
+                ("--sign" | "--no-sign", _) => return Err("--sign and --no-sign contradict each other".into()),
+                ("--shim", false) => options.shim = Some(value()?.into()),
                 ("--removable", false) => options.removable = true,
                 ("--set-first", false) => options.set_first = true,
                 ("--bootnext", false) => options.bootnext = true,
@@ -123,14 +168,35 @@ fn source(options: &Options) -> PathBuf {
 pub fn install(options: &Options) -> Result<(), String> {
     let source = source(options);
     let binary = fs::read(&source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+    let shim = options.shim.as_deref().map(ShimFiles::read).transpose()?;
     let esp = find_esp(options.esp.as_deref())?;
-    let target = esp.root.join(ESP_DIR).join(EFI_NAME);
-    copy_in(&binary, &target)?;
-    println!("Installed Catnip {} as {}", version_of(&binary).unwrap_or("?".into()), target.display());
+    let sign = sign::wanted(options.sign)?;
+    let dir = esp.root.join(ESP_DIR);
+    let target = dir.join(EFI_NAME);
+    let signed = put(&binary, &target, sign)?;
+    println!(
+        "Installed Catnip {} as {}{}",
+        version_of(&binary).unwrap_or("?".into()),
+        target.display(),
+        if sign { ", signed with sbctl's keys" } else { "" }
+    );
+    if let Some(shim) = &shim {
+        shim.install(&dir.join(SHIM), &dir.join(MOK_MANAGER))?;
+    }
     if options.removable {
         let removable = esp.root.join(REMOVABLE);
-        copy_in(&binary, &removable)?;
-        println!("Installed it as {} too", removable.display());
+        match &shim {
+            None => {
+                put(&binary, &removable, sign)?;
+                println!("Installed it as {} too", removable.display());
+            }
+            Some(shim) => {
+                let boot_dir = esp.root.join("EFI/BOOT");
+                shim.install(&removable, &boot_dir.join(MOK_MANAGER))?;
+                put(&binary, &boot_dir.join(SHIM_DEFAULT), sign)?;
+                println!("Installed it as {} too, behind shim", boot_dir.join(SHIM_DEFAULT).display());
+            }
+        }
     }
     let themes = Path::new(PACKAGED_THEMES);
     if themes.is_dir() {
@@ -140,11 +206,12 @@ pub fn install(options: &Options) -> Result<(), String> {
             println!("Copied {copied} theme file(s) to {}", to.display());
         }
     }
+    let vars = Efivars::system();
+    warn_if_unsigned(&vars, signed);
     if options.no_nvram {
         return Ok(());
     }
 
-    let vars = Efivars::system();
     if !vars.available() {
         return Err(format!(
             "{} does not exist, so no boot entry can be made (did this system boot through UEFI?); \
@@ -154,17 +221,29 @@ pub fn install(options: &Options) -> Result<(), String> {
     }
     let device = esp.device.ok_or("cannot tell which partition the ESP is mounted from")?;
     let partition = Partition::of(&device)?;
-    let loader = format!("\\{}\\{EFI_NAME}", ESP_DIR.replace('/', "\\"));
-    let option = load_option(LABEL, &partition, &loader);
+    let catnip = esp_path(EFI_NAME);
+    let shim_path = esp_path(SHIM);
+    // Behind shim, the entry starts shim and names Catnip in its load
+    // options, which shim reads as the loader to start.
+    let (loader, data) = match &shim {
+        Some(_) => (shim_path.clone(), utf16z(&catnip)),
+        None => (catnip.clone(), Vec::new()),
+    };
+    let option = load_option(LABEL, &partition, &loader, &data);
 
     let entries = boot_entries(&vars);
-    let number = match entries.iter().find(|(_, data)| is_ours(data, &loader)) {
+    let mine = |data: &[u8]| is_ours(data, &catnip) || is_ours(data, &shim_path);
+    let number = match entries.iter().find(|(_, data)| mine(data)) {
         Some((number, _)) => *number,
         None => (0..=0xffffu16).find(|n| !entries.iter().any(|(m, _)| m == n)).ok_or("no free Boot#### number")?,
     };
     let name = format!("Boot{number:04X}");
+    let through = if shim.is_some() { format!(" (through {loader})") } else { String::new() };
     if vars.set(&name, GLOBAL_GUID, &option)? {
-        println!("Boot entry {name} \"{LABEL}\": {loader} on partition {} of {}", partition.number, partition.disk);
+        println!(
+            "Boot entry {name} \"{LABEL}\": {catnip}{through} on partition {} of {}",
+            partition.number, partition.disk
+        );
     } else {
         println!("Boot entry {name} \"{LABEL}\" is already in place");
     }
@@ -211,8 +290,23 @@ pub fn update(options: &Options) -> Result<(), String> {
         }
         Err(e) => return Err(format!("cannot read {}: {e}", target.display())),
     };
-    if installed == binary {
-        println!("Catnip on {} is up to date.", esp.root.display());
+    let sign = sign::wanted(options.sign)?;
+    // The removable copies are replaced only if they are this same Catnip.
+    let copies: Vec<PathBuf> = [esp.root.join(REMOVABLE), esp.root.join("EFI/BOOT").join(SHIM_DEFAULT)]
+        .into_iter()
+        .filter(|path| fs::read(path).is_ok_and(|data| sign::same_program(&data, &installed)))
+        .collect();
+    if sign::same_program(&installed, &binary) {
+        if sign && !sign::is_signed(&installed) {
+            put(&binary, &target, true)?;
+            println!("Signed Catnip {} in {}", version_of(&binary).as_deref().unwrap_or("?"), target.display());
+            for copy in &copies {
+                put(&binary, copy, true)?;
+                println!("Signed {} too", copy.display());
+            }
+        } else {
+            println!("Catnip on {} is up to date.", esp.root.display());
+        }
         return Ok(());
     }
     let (new, old) = (version_of(&binary), version_of(&installed));
@@ -225,21 +319,90 @@ pub fn update(options: &Options) -> Result<(), String> {
         );
         return Ok(());
     }
-    // The removable copy is replaced only if it was this same Catnip.
-    let removable = esp.root.join(REMOVABLE);
-    let removable_is_ours = fs::read(&removable).is_ok_and(|data| data == installed);
-    copy_in(&binary, &target)?;
+    let signed = put(&binary, &target, sign)?;
     println!(
-        "Updated Catnip {} to {} in {}",
+        "Updated Catnip {} to {} in {}{}",
         old.as_deref().unwrap_or("?"),
         new.as_deref().unwrap_or("?"),
-        target.display()
+        target.display(),
+        if sign { ", signed with sbctl's keys" } else { "" }
     );
-    if removable_is_ours {
-        copy_in(&binary, &removable)?;
-        println!("Updated {} too", removable.display());
+    for copy in &copies {
+        put(&binary, copy, sign)?;
+        println!("Updated {} too", copy.display());
     }
+    warn_if_unsigned(&Efivars::system(), signed);
     Ok(())
+}
+
+/// `\EFI\catnip\NAME`, as a load option's file path node has it.
+fn esp_path(name: &str) -> String {
+    format!("\\{}\\{name}", ESP_DIR.replace('/', "\\"))
+}
+
+/// Says so when Secure Boot is on and what was installed is not signed:
+/// the firmware (or shim) would refuse it at the next boot.
+fn warn_if_unsigned(vars: &Efivars, signed: bool) {
+    let secure_boot = vars.get("SecureBoot", GLOBAL_GUID).ok().flatten().is_some_and(|v| v == [1]);
+    if secure_boot && !signed {
+        eprintln!(
+            "warning: Secure Boot is on and {EFI_NAME} is not signed, so the firmware will refuse to start it. \
+             Sign it with sbctl (sbctl create-keys, sbctl enroll-keys, then catnipctl update --sign), \
+             or boot it through shim with a Machine Owner Key (docs/secure-boot.md)."
+        );
+    }
+}
+
+/// A signed shim and, from the same folder, MokManager.
+struct ShimFiles {
+    shim: Vec<u8>,
+    mok_manager: Option<Vec<u8>>,
+}
+
+impl ShimFiles {
+    fn read(path: &Path) -> Result<Self, String> {
+        let shim = fs::read(path).map_err(|e| format!("--shim: cannot read {}: {e}", path.display()))?;
+        catnip_core::pe::parse(&shim).map_err(|e| format!("--shim: {} is {e}", path.display()))?;
+        if !sign::is_signed(&shim) {
+            eprintln!("warning: {} is not signed: firmware with Secure Boot on refuses it", path.display());
+        }
+        let mok_path = path.with_file_name(MOK_MANAGER);
+        let mok_manager = fs::read(&mok_path).ok();
+        if mok_manager.is_none() {
+            eprintln!(
+                "warning: no {} next to {}: without MokManager, shim cannot enroll a key (mokutil --import)",
+                MOK_MANAGER,
+                path.display()
+            );
+        }
+        Ok(Self { shim, mok_manager })
+    }
+
+    fn install(&self, shim: &Path, mok_manager: &Path) -> Result<(), String> {
+        copy_in(&self.shim, shim)?;
+        println!("Installed shim as {}", shim.display());
+        if let Some(data) = &self.mok_manager {
+            copy_in(data, mok_manager)?;
+            println!("Installed MokManager as {}", mok_manager.display());
+        }
+        Ok(())
+    }
+}
+
+/// Writes `data` to `path` like [`copy_in`], signed with sbctl's keys
+/// first if `sign`. Returns whether what is now at `path` is signed.
+fn put(data: &[u8], path: &Path, sign: bool) -> Result<bool, String> {
+    if !sign {
+        copy_in(data, path)?;
+        return Ok(sign::is_signed(data));
+    }
+    let tmp = write_tmp(data, path)?;
+    if let Err(e) = sign::sign(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    Ok(true)
 }
 
 /// The version a `catnipx64.efi` carries, from its marker.
@@ -253,12 +416,19 @@ pub fn version_of(binary: &[u8]) -> Option<String> {
 /// Writes `data` to `path` through a temporary file and a rename,
 /// making the folders it needs.
 fn copy_in(data: &[u8], path: &Path) -> Result<(), String> {
+    let tmp = write_tmp(data, path)?;
+    fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+}
+
+/// Writes `data` next to `path`, making the folders it needs; returns the
+/// temporary file's path.
+fn write_tmp(data: &[u8], path: &Path) -> Result<PathBuf, String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     let tmp = path.with_extension("catnip-tmp");
     fs::write(&tmp, data).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+    Ok(tmp)
 }
 
 /// Copies the files under `from` that are missing under `to`: a theme
@@ -342,8 +512,9 @@ fn utf16z(text: &str) -> Vec<u8> {
     text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
 }
 
-/// An `EFI_LOAD_OPTION`, active, booting `loader` on `partition`.
-pub fn load_option(label: &str, partition: &Partition, loader: &str) -> Vec<u8> {
+/// An `EFI_LOAD_OPTION`, active, booting `loader` on `partition` and
+/// passing it `data` as its load options.
+pub fn load_option(label: &str, partition: &Partition, loader: &str, data: &[u8]) -> Vec<u8> {
     let mut path = Vec::new();
     // Hard drive: media (4), subtype 1, 42 bytes.
     path.extend_from_slice(&[4, 1, 42, 0]);
@@ -365,6 +536,7 @@ pub fn load_option(label: &str, partition: &Partition, loader: &str) -> Vec<u8> 
     out.extend_from_slice(&(path.len() as u16).to_le_bytes());
     out.extend(utf16z(label));
     out.extend(path);
+    out.extend_from_slice(data);
     out
 }
 
@@ -437,7 +609,7 @@ mod tests {
 
     #[test]
     fn load_option_layout() {
-        let option = load_option("Catnip", &esp(), "\\EFI\\catnip\\catnipx64.efi");
+        let option = load_option("Catnip", &esp(), "\\EFI\\catnip\\catnipx64.efi", &[]);
         assert_eq!(&option[..4], &[1, 0, 0, 0]);
         let path_len = u16::from_le_bytes([option[4], option[5]]) as usize;
         let label_len = utf16z("Catnip").len();
@@ -454,6 +626,18 @@ mod tests {
         assert!(is_ours(&option, "\\EFI\\catnip\\catnipx64.efi"));
         assert!(is_ours(&option, "\\efi\\CATNIP\\catnipx64.efi"));
         assert!(!is_ours(&option, "\\EFI\\systemd\\systemd-bootx64.efi"));
+    }
+
+    #[test]
+    fn load_option_through_shim() {
+        let catnip = esp_path(EFI_NAME);
+        let option = load_option("Catnip", &esp(), &esp_path(SHIM), &utf16z(&catnip));
+        let path_len = u16::from_le_bytes([option[4], option[5]]) as usize;
+        let data = &option[6 + utf16z("Catnip").len() + path_len..];
+        assert_eq!(data, utf16z(&catnip), "shim reads its load options as the loader to start");
+        assert_eq!(catnip, format!("\\EFI\\catnip\\{EFI_NAME}"));
+        assert!(is_ours(&option, &catnip), "an entry through shim is still Catnip's");
+        assert!(is_ours(&option, &esp_path(SHIM)));
     }
 
     #[test]
@@ -481,5 +665,12 @@ mod tests {
         assert!(parse(&["--set-first"], true).is_err());
         assert!(parse(&["--no-nvram", "--bootnext"], false).is_err());
         assert!(parse(&["--force"], true).unwrap().force);
+        assert_eq!(parse(&[], false).unwrap().sign, Mode::Auto);
+        assert_eq!(parse(&["--sign"], true).unwrap().sign, Mode::Always);
+        assert_eq!(parse(&["--no-sign"], false).unwrap().sign, Mode::Never);
+        assert!(parse(&["--sign", "--no-sign"], false).is_err());
+        let o = parse(&["--shim", "/usr/share/shim-signed/shimx64.efi"], false).unwrap();
+        assert_eq!(o.shim.as_deref(), Some(Path::new("/usr/share/shim-signed/shimx64.efi")));
+        assert!(parse(&["--shim=x"], true).is_err(), "update keeps what install chose");
     }
 }

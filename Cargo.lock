@@ -117,14 +117,14 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "catnip-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "catnip-efi"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "catnip-core",
  "catnip-ui",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "catnip-preview"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "catnip-core",
  "catnip-ui",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "catnip-ui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "catnip-core",
  "fontdue",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "catnipctl"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "catnip-core",
  "catnip-ui",
@@ -1342,7 +1342,7 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "catnip-core",

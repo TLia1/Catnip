@@ -23,7 +23,8 @@
 //! ```
 //!
 //! The editor's layout is [`EditorLayout`]'s, the snapshot list's
-//! [`SnapshotLayout`]'s. Nothing is ever written to the last row or the
+//! [`SnapshotLayout`]'s. The password prompt shows one `*` per character
+//! typed, never the characters. Nothing is ever written to the last row or the
 //! last column, where some consoles scroll.
 
 use alloc::format;
@@ -47,6 +48,9 @@ const BANNER_ROW: usize = 2;
 const LIST_TOP: usize = 3;
 /// Sub-entries are indented under their parent.
 const INDENT: &str = "   ";
+/// The password prompt's rows: its field, and the line under it.
+const PASSWORD_FIELD_ROW: usize = LIST_TOP + 3;
+const PASSWORD_STATUS_ROW: usize = PASSWORD_FIELD_ROW + 2;
 
 pub struct Tui {
     cols: usize,
@@ -115,6 +119,12 @@ impl Tui {
         if matches!(menu.view(), View::Snapshots) {
             if redraw.snapshots {
                 self.draw_snapshots(menu);
+            }
+            return;
+        }
+        if matches!(menu.view(), View::Password) {
+            if redraw.password {
+                screen::with(|out| self.password_field(out, menu));
             }
             return;
         }
@@ -198,6 +208,15 @@ impl Tui {
                     }
                 }
                 View::Editor | View::Snapshots => {}
+                View::Password => {
+                    let Some(prompt) = present::password_prompt(menu) else { return };
+                    let width = cols - 2 * MARGIN;
+                    put(out, MARGIN, HEADER_ROW, Color::White, &fit(&prompt.title, width));
+                    put(out, MARGIN, LIST_TOP, Color::LightGray, &fit(&prompt.subtitle, width));
+                    put(out, MARGIN, PASSWORD_FIELD_ROW - 1, Color::DarkGray, "Password:");
+                    put(out, MARGIN, rows - 2, Color::DarkGray, &fit(prompt.hint, width));
+                    self.password_field(out, menu);
+                }
                 View::Error(report) => {
                     let width = cols - 2 * MARGIN;
                     let _ = out.set_color(Color::White, Color::Red);
@@ -212,6 +231,17 @@ impl Tui {
             }
             let _ = out.set_color(Color::LightGray, Color::Black);
         });
+    }
+
+    /// The password field and the line under it.
+    fn password_field(&self, out: &mut Output, menu: &Menu) {
+        let Some(prompt) = present::password_prompt(menu) else { return };
+        let width = self.width();
+        let mask: String = "*".repeat(prompt.typed.min(width.saturating_sub(2)));
+        put(out, MARGIN, PASSWORD_FIELD_ROW, Color::White, &fit(&format!("{mask}_"), width));
+        let (tone, text) = &prompt.status;
+        put(out, MARGIN, PASSWORD_STATUS_ROW, color(*tone), &fit(text, width));
+        let _ = out.set_color(Color::LightGray, Color::Black);
     }
 
     /// Draws the editor, writing only the rows that changed since the last

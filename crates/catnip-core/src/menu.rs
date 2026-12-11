@@ -5,10 +5,10 @@
 //! It never draws and never touches the firmware, so all of its behaviour is
 //! tested on the host.
 //!
-//! The views so far: the menu, the snapshot list of an entry, the
-//! command-line editor, the log, the list of problems found in the
-//! configuration and entries, and the error dialog shown when a boot
-//! fails. The password prompt arrives with M8.
+//! The views: the menu, the snapshot list of an entry, the command-line
+//! editor and the password prompt in front of it, the log, the list of
+//! problems found in the configuration and entries, and the error dialog
+//! shown when a boot fails.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -21,7 +21,9 @@ use crate::entry::{Entry, EntryKind};
 use crate::guid::Guid;
 pub use crate::key::Key;
 use crate::key::{Action, Bindings};
+use crate::lockdown::EditorAccess;
 use crate::overrides::Change;
+use crate::password;
 use crate::snapshot::{self, Snapshot};
 
 /// What the error dialog says. The firmware layer fills it in when a boot
@@ -40,6 +42,9 @@ pub enum View {
     Snapshots,
     /// The command-line editor; [`Menu::editor`] has its state.
     Editor,
+    /// The password the editor asks for (`editor.mode = "password"`);
+    /// [`Menu::password_prompt`] has its state.
+    Password,
     Log,
     Problems,
     Error(ErrorReport),
@@ -58,6 +63,8 @@ pub struct Redraw {
     pub editor: bool,
     /// The snapshot list's rows or its selection.
     pub snapshots: bool,
+    /// The password prompt's field or its message.
+    pub password: bool,
 }
 
 /// What happened in the editor, for the log and the test events.
@@ -67,6 +74,21 @@ pub enum EditorEvent {
     /// A line's text changed, so the warnings may have too.
     Edited,
     /// Esc: the edits are gone.
+    Cancelled,
+}
+
+/// What happened at the password prompt, for the log and the test events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordEvent {
+    Opened,
+    /// A wrong password: the prompt now waits this long before taking
+    /// another.
+    Wrong {
+        failures: u32,
+        wait_ms: u64,
+    },
+    /// The right one: the editor opens, and stays unlocked until the next boot.
+    Unlocked,
     Cancelled,
 }
 
@@ -100,6 +122,7 @@ pub struct Update {
     /// booting fails, report it with [`Menu::boot_failed`].
     pub boot: Option<usize>,
     pub editor: Option<EditorEvent>,
+    pub password: Option<PasswordEvent>,
     pub snapshots: Option<SnapshotEvent>,
     /// The user made this entry the default (`d`): write
     /// `LoaderEntryDefault`.
@@ -120,8 +143,9 @@ pub struct Boot {
 /// The command-line editor's settings.
 #[derive(Debug, Clone)]
 pub struct EditorOptions {
-    /// `e` opens the editor (`editor.mode = "enabled"`).
-    pub enabled: bool,
+    /// What `e` does: open the editor, ask for a password, or nothing
+    /// ([`crate::lockdown::editor_access`]).
+    pub access: EditorAccess,
     /// The chips under the line (`editor.presets`).
     pub presets: Vec<String>,
     /// Secure Boot is on, so a UKI ignores any command line but its own.
@@ -130,7 +154,7 @@ pub struct EditorOptions {
 
 impl Default for EditorOptions {
     fn default() -> Self {
-        Self { enabled: true, presets: Vec::new(), secure_boot: false }
+        Self { access: EditorAccess::Open, presets: Vec::new(), secure_boot: false }
     }
 }
 
@@ -193,6 +217,52 @@ pub struct Menu {
     notice: Option<String>,
     /// What Ctrl+S just saved, for the firmware layer to store.
     override_change: Option<Change>,
+    /// The open password prompt.
+    password: Option<PasswordPrompt>,
+    /// Wrong passwords in a row, this boot; not reset by Esc, so closing
+    /// the prompt does not skip the wait.
+    password_failures: u32,
+    /// Milliseconds before the prompt takes another password.
+    password_wait_ms: u64,
+    /// The right password was given: the editor opens without asking.
+    unlocked: bool,
+}
+
+/// The password prompt's state.
+#[derive(Debug)]
+struct PasswordPrompt {
+    typed: Vec<char>,
+    /// Where the editor opens once unlocked: on the entry, or this snapshot.
+    snapshot: Option<usize>,
+}
+
+impl PasswordPrompt {
+    /// Forgets what was typed, overwriting it first.
+    fn wipe(&mut self) {
+        self.typed.fill('\0');
+        self.typed.clear();
+    }
+}
+
+impl Drop for PasswordPrompt {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+/// The password prompt, as the UIs draw it.
+#[derive(Debug, Clone, Copy)]
+pub struct PasswordView<'a> {
+    /// The entry whose command line it unlocks.
+    pub entry: &'a Entry,
+    /// Its snapshot, when the editor opens on one from the snapshot list.
+    pub snapshot: Option<&'a Snapshot>,
+    /// How many characters were typed; never what they are.
+    pub typed: usize,
+    /// Wrong passwords so far, this boot.
+    pub failures: u32,
+    /// Whole seconds before another password is taken, rounded up.
+    pub wait_secs: u64,
 }
 
 /// How far a scrolling view is from its starting end.
@@ -262,6 +332,10 @@ impl Menu {
             partitions: None,
             notice: None,
             override_change: None,
+            password: None,
+            password_failures: 0,
+            password_wait_ms: 0,
+            unlocked: false,
         }
     }
 
@@ -321,11 +395,25 @@ impl Menu {
         self.partitions = Some(partitions);
     }
 
-    /// Whether `e` opens the editor: on the selected entry, or in the
-    /// snapshot list on the selected snapshot.
+    /// The password prompt, while [`View::Password`] is open.
+    #[must_use]
+    pub fn password_prompt(&self) -> Option<PasswordView<'_>> {
+        let prompt = self.password.as_ref().filter(|_| self.view == View::Password)?;
+        let entry = self.entries.get(self.selected)?;
+        Some(PasswordView {
+            entry,
+            snapshot: prompt.snapshot.and_then(|i| entry.snapshots.get(i)),
+            typed: prompt.typed.len(),
+            failures: self.password_failures,
+            wait_secs: self.password_wait_ms.div_ceil(1000),
+        })
+    }
+
+    /// Whether `e` opens the editor (perhaps after a password): on the
+    /// selected entry, or in the snapshot list on the selected snapshot.
     #[must_use]
     pub fn can_edit(&self) -> bool {
-        if !self.editor_options.enabled {
+        if !self.editor_options.access.allowed() {
             return false;
         }
         if self.view == View::Snapshots {
@@ -441,10 +529,16 @@ impl Menu {
         self.problem_scroll.set_geometry(lines, page);
     }
 
-    /// Advances the countdown by `elapsed_ms` of timer ticks.
+    /// Advances the countdown, and the password prompt's wait, by
+    /// `elapsed_ms` of timer ticks.
     pub fn on_tick(&mut self, elapsed_ms: u64) -> Update {
         self.pending = None;
         let mut update = Update::default();
+        if self.password_wait_ms > 0 {
+            let before = self.password_wait_ms.div_ceil(1000);
+            self.password_wait_ms = self.password_wait_ms.saturating_sub(elapsed_ms);
+            update.redraw.password = self.view == View::Password && before != self.password_wait_ms.div_ceil(1000);
+        }
         let Some(left) = self.countdown_ms else { return update };
         let before = self.countdown_secs();
         let left = left.saturating_sub(elapsed_ms);
@@ -478,6 +572,7 @@ impl Menu {
             View::Menu => self.menu_key(key, &mut update),
             View::Snapshots => self.snapshots_key(key, &mut update),
             View::Editor => self.editor_key(key, &mut update),
+            View::Password => self.password_key(key, &mut update),
             View::Log => {
                 if self.closes(key, Action::Log) {
                     self.open(View::Menu, &mut update);
@@ -636,6 +731,12 @@ impl Menu {
         if !self.can_edit() {
             return;
         }
+        if matches!(self.editor_options.access, EditorAccess::Password(_)) && !self.unlocked {
+            self.password = Some(PasswordPrompt { typed: Vec::new(), snapshot });
+            self.open(View::Password, update);
+            update.password = Some(PasswordEvent::Opened);
+            return;
+        }
         let parent = &self.entries[self.selected];
         let target = snapshot.and_then(|i| parent.snapshots.get(i)).map(|s| s.entry(parent));
         let entry = target.as_ref().unwrap_or(parent);
@@ -725,6 +826,66 @@ impl Menu {
                 update.boot = Some(index);
             }
         }
+    }
+
+    /// The password prompt's keys: characters and Backspace edit the hidden
+    /// field, Ctrl+U clears it, Enter checks it, Esc goes back. During the
+    /// wait after a wrong password only Esc does anything.
+    fn password_key(&mut self, key: Key, update: &mut Update) {
+        let Some(prompt) = &mut self.password else {
+            self.open(View::Menu, update);
+            return;
+        };
+        if key == Key::Escape {
+            let back = if self.snapshots.is_some() { View::Snapshots } else { View::Menu };
+            self.password = None;
+            self.open(back, update);
+            update.password = Some(PasswordEvent::Cancelled);
+            return;
+        }
+        if self.password_wait_ms > 0 {
+            return;
+        }
+        match key {
+            Key::Char(c) if prompt.typed.len() < password::MAX_LEN => prompt.typed.push(c),
+            Key::Backspace => {
+                if let Some(last) = prompt.typed.last_mut() {
+                    *last = '\0';
+                    prompt.typed.pop();
+                }
+            }
+            Key::Ctrl('u') => prompt.wipe(),
+            Key::Enter => {
+                let EditorAccess::Password(hash) = &self.editor_options.access else { return };
+                // UTF-8, in a buffer sized up front so that no copy is left
+                // behind by a reallocation, and overwritten once checked.
+                let mut typed = Vec::with_capacity(prompt.typed.iter().map(|c| c.len_utf8()).sum());
+                for c in &prompt.typed {
+                    typed.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                let right = hash.verify(&typed);
+                typed.fill(0);
+                prompt.wipe();
+                if right {
+                    self.password_failures = 0;
+                    self.unlocked = true;
+                    let snapshot = prompt.snapshot;
+                    self.password = None;
+                    // Back where it was asked from, so the editor's Esc returns there.
+                    self.view = if self.snapshots.is_some() { View::Snapshots } else { View::Menu };
+                    update.password = Some(PasswordEvent::Unlocked);
+                    self.open_editor(snapshot, update);
+                    update.redraw.all = true;
+                } else {
+                    self.password_failures = self.password_failures.saturating_add(1);
+                    self.password_wait_ms = password::delay_ms(self.password_failures);
+                    update.password =
+                        Some(PasswordEvent::Wrong { failures: self.password_failures, wait_ms: self.password_wait_ms });
+                }
+            }
+            _ => return,
+        }
+        update.redraw.password = true;
     }
 
     /// Whether `key` leaves a full-screen view opened by `action`.
@@ -1390,10 +1551,127 @@ unavailable = "no initramfs"
         assert_eq!(menu.on_key(Key::Ctrl('e')), Update::default());
         assert_eq!(menu.view(), &View::Menu);
 
-        let mut menu = editing(EditorOptions { enabled: false, ..EditorOptions::default() });
+        let off = EditorAccess::Off(crate::lockdown::Off::Disabled);
+        let mut menu = editing(EditorOptions { access: off, ..EditorOptions::default() });
         assert!(!menu.can_edit());
         menu.on_key(Key::Char('e'));
         assert_eq!(menu.view(), &View::Menu);
+    }
+
+    fn locked() -> Menu {
+        let hash = password::Hash::new(b"s3cret", b"saltsalt", 1000);
+        editing(EditorOptions { access: EditorAccess::Password(hash), ..EditorOptions::default() })
+    }
+
+    fn type_text(menu: &mut Menu, text: &str) {
+        for c in text.chars() {
+            assert!(menu.on_key(Key::Char(c)).redraw.password, "{c}");
+        }
+    }
+
+    #[test]
+    fn the_password_opens_the_editor_and_stays_given() {
+        let mut menu = locked();
+        assert!(menu.can_edit(), "the hint shows: the editor is one password away");
+        let update = menu.on_key(Key::Char('e'));
+        assert_eq!(update.password, Some(PasswordEvent::Opened));
+        assert_eq!(update.editor, None);
+        assert_eq!(menu.view(), &View::Password);
+        assert!(menu.editor().is_none());
+        type_text(&mut menu, "s3cretx");
+        menu.on_key(Key::Backspace);
+        let prompt = menu.password_prompt().unwrap();
+        assert_eq!((prompt.entry.id.as_str(), prompt.typed, prompt.failures), ("arch", 6, 0));
+        let update = menu.on_key(Key::Enter);
+        assert_eq!(update.password, Some(PasswordEvent::Unlocked));
+        assert_eq!(update.editor, Some(EditorEvent::Opened));
+        assert_eq!(menu.view(), &View::Editor);
+        assert_eq!(editor_text(&menu), "root=x rw");
+        // Esc leaves the editor for the menu; `e` then opens it at once.
+        menu.on_key(Key::Escape);
+        assert_eq!(menu.view(), &View::Menu);
+        assert_eq!(menu.on_key(Key::Char('e')).editor, Some(EditorEvent::Opened));
+    }
+
+    #[test]
+    fn a_wrong_password_waits_longer_each_time() {
+        let mut menu = locked();
+        menu.on_key(Key::Char('e'));
+        type_text(&mut menu, "guess");
+        let update = menu.on_key(Key::Enter);
+        assert_eq!(update.password, Some(PasswordEvent::Wrong { failures: 1, wait_ms: 1000 }));
+        assert_eq!(menu.view(), &View::Password);
+        let prompt = menu.password_prompt().unwrap();
+        assert_eq!((prompt.typed, prompt.failures, prompt.wait_secs), (0, 1, 1));
+        // Keys are ignored while it waits; the right password too.
+        assert_eq!(menu.on_key(Key::Char('s')), Update::default());
+        assert_eq!(menu.password_prompt().unwrap().typed, 0);
+        let update = menu.on_tick(600);
+        assert!(!update.redraw.password, "still 1 s, rounded up");
+        let update = menu.on_tick(400);
+        assert!(update.redraw.password, "the wait is over");
+        assert_eq!(menu.password_prompt().unwrap().wait_secs, 0);
+        type_text(&mut menu, "again");
+        let update = menu.on_key(Key::Enter);
+        assert_eq!(update.password, Some(PasswordEvent::Wrong { failures: 2, wait_ms: 2000 }));
+        // Esc does not skip the wait: it is still there when the prompt comes back.
+        assert_eq!(menu.on_key(Key::Escape).password, Some(PasswordEvent::Cancelled));
+        assert_eq!(menu.view(), &View::Menu);
+        menu.on_key(Key::Char('e'));
+        assert_eq!(menu.password_prompt().unwrap().wait_secs, 2);
+        menu.on_tick(2000);
+        type_text(&mut menu, "s3cret");
+        assert_eq!(menu.on_key(Key::Enter).password, Some(PasswordEvent::Unlocked));
+        assert_eq!(menu.view(), &View::Editor);
+    }
+
+    #[test]
+    fn password_field_keys() {
+        let mut menu = locked();
+        menu.on_key(Key::Char('e'));
+        type_text(&mut menu, "abc");
+        menu.on_key(Key::Ctrl('u'));
+        assert_eq!(menu.password_prompt().unwrap().typed, 0);
+        assert_eq!(menu.on_key(Key::Backspace).password, None);
+        assert_eq!(menu.on_key(Key::Down), Update::default());
+        for _ in 0..password::MAX_LEN + 5 {
+            menu.on_key(Key::Char('x'));
+        }
+        assert_eq!(menu.password_prompt().unwrap().typed, password::MAX_LEN);
+    }
+
+    #[test]
+    fn the_password_guards_snapshots_too() {
+        let mut menu = locked();
+        let snapshot = Snapshot {
+            group: "root".into(),
+            number: 7,
+            title: "before the update".into(),
+            date: "2026-12-08T21:14:00Z".into(),
+            kind: snapshot::Kind::Single,
+            pre: None,
+            kernel_version: None,
+            kernel: Some(EfiPath::from_bls("/EFI/catnip/store/k")),
+            initrds: Vec::new(),
+            options: "root=x rootflags=subvol=@snapshots/7".into(),
+            readonly: false,
+            unavailable: None,
+        };
+        menu.entries[0].snapshots = vec![snapshot];
+        menu.on_key(Key::Char('s'));
+        assert_eq!(menu.view(), &View::Snapshots);
+        menu.on_key(Key::Char('e'));
+        assert_eq!(menu.view(), &View::Password);
+        assert!(menu.password_prompt().unwrap().snapshot.is_some());
+        // Esc goes back to the list it came from.
+        menu.on_key(Key::Escape);
+        assert_eq!(menu.view(), &View::Snapshots);
+        menu.on_key(Key::Char('e'));
+        type_text(&mut menu, "s3cret");
+        menu.on_key(Key::Enter);
+        assert_eq!(menu.view(), &View::Editor);
+        menu.on_key(Key::Escape);
+        assert_eq!(menu.view(), &View::Snapshots, "the editor returns where it was opened from");
     }
 
     #[test]

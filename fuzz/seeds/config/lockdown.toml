@@ -1,0 +1,6 @@
+[editor]
+mode = "password"
+password = "$pbkdf2-sha256$1000$Y2F0bmlwLXNhbHQh$qKXTpFFtFfs1yWkDDn00IJIuQppbD9Flleye8Rb/C5Y"
+
+[secure_boot]
+policy = "strict"

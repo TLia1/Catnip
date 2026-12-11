@@ -20,8 +20,9 @@
 //!           Up/Down select   Enter boot   E edit         hints
 //! ```
 //!
-//! The editor, the log, the problem list and the error dialog are drawn
-//! over the theme's background in its palette ([`panels`]); the snapshot
+//! The editor, the log, the problem list, the error dialog and the
+//! password prompt are drawn over the theme's background in its palette
+//! ([`panels`]); the snapshot
 //! list is a card over the menu screen, styled by the theme's `snapshots`
 //! widget.
 
@@ -95,6 +96,7 @@ enum Screen {
     Problems,
     Error,
     Snapshots,
+    Password,
 }
 
 fn screen_of(view: &View) -> Screen {
@@ -105,6 +107,7 @@ fn screen_of(view: &View) -> Screen {
         View::Problems => Screen::Problems,
         View::Error(_) => Screen::Error,
         View::Snapshots => Screen::Snapshots,
+        View::Password => Screen::Password,
     }
 }
 
@@ -115,6 +118,8 @@ pub struct Gui {
     scene: look::Scene,
     base: Option<Screen>,
     grid: panels::Grid,
+    /// The password card's live parts.
+    password: panels::PasswordCard,
     editor: EditorLayout,
     snapshots: SnapshotLayout,
     /// The editor or snapshot rows on screen, to redraw only changed ones.
@@ -157,6 +162,7 @@ impl Gui {
             scene,
             base: None,
             grid: panels::Grid::default(),
+            password: panels::PasswordCard::default(),
             editor: EditorLayout::new(),
             snapshots: SnapshotLayout::new(),
             drawn: Vec::new(),
@@ -233,6 +239,7 @@ impl Gui {
             match screen {
                 Screen::Editor if redraw.editor => self.draw_editor(menu, false),
                 Screen::Snapshots if redraw.snapshots => self.draw_snapshot_rows(menu, false),
+                Screen::Password if redraw.password => self.draw_password(menu, false),
                 Screen::Menu => self.update_menu(menu, redraw),
                 _ => {}
             }
@@ -274,6 +281,7 @@ impl Gui {
             }
             Screen::Log | Screen::Problems => self.draw_list(menu, screen),
             Screen::Error => self.draw_error(menu),
+            Screen::Password => self.draw_password(menu, true),
             Screen::Snapshots => {
                 self.snapshots.reset();
                 self.drawn.clear();

@@ -65,6 +65,24 @@
 //!   shares a row, the uncaptured snapshot cannot boot, and the snapshot
 //!   taken before the update boots with the kernel and initramfs it had
 //!   (the old marker), its subvolume and `catnip.overlay=1`.
+//! - **Lockdown**, M8: with `editor.mode = "password"`, `e` asks for the
+//!   password; a wrong one makes the prompt wait a second (keys typed
+//!   meanwhile are dropped), the right one opens the editor, and the edited
+//!   entry boots. The next boot asks again. Nothing typed at the prompt
+//!   reaches the serial log.
+//! - **Secure Boot**, M8: OVMF's Secure Boot build with a test key
+//!   enrolled as PK, KEK and db, and Catnip signed with it. The editor is
+//!   off by default, an unsigned image is refused with the error dialog, a
+//!   signed "kernel" boots with any command line (the relaxed policy), and
+//!   a Catnip with `secure_boot.policy = "strict"` hides its Linux entries
+//!   and boots a signed UKI.
+//! - **TPM**, M8: without a TPM, `LoaderTpm2ActivePcrBanks` is `0` and
+//!   nothing is measured. With `swtpm` installed, a software TPM 2.0: the
+//!   configuration is measured into PCR 5 and the command line handed to a
+//!   kernel into PCR 12, each with the SHA-256 the test computes.
+//! - **aarch64**, M8, when `qemu-system-aarch64` and AAVMF are installed:
+//!   the aarch64 build comes up on QEMU's `virt` machine, chainloads a
+//!   copy of itself, and shuts the machine down.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -112,7 +130,20 @@ const DEBUG: &str = "[debug]\nserial = true\ntest_events = true\n";
 const CONFIG_PATH: &str = "EFI/catnip/catnip.toml";
 
 /// The QEMU tests, by the names `cargo xtask test NAME…` takes.
-const QEMU_TESTS: &[&str] = &["menu", "safe-mode", "persistence", "graphics", "theme", "linux", "editor", "snapshots"];
+const QEMU_TESTS: &[&str] = &[
+    "menu",
+    "safe-mode",
+    "persistence",
+    "graphics",
+    "theme",
+    "linux",
+    "editor",
+    "snapshots",
+    "lockdown",
+    "secureboot",
+    "tpm",
+    "aarch64",
+];
 
 pub fn run(args: &TestArgs) -> Result<ExitCode> {
     for name in &args.tests {
@@ -150,6 +181,21 @@ pub fn run(args: &TestArgs) -> Result<ExitCode> {
     }
     if wanted("theme") {
         theme_test(&efi).context("QEMU theme test")?;
+    }
+    if wanted("lockdown") {
+        lockdown_test(&efi).context("QEMU lockdown test")?;
+    }
+    if wanted("secureboot") {
+        secureboot_test(&efi).context("QEMU Secure Boot test")?;
+    }
+    if wanted("tpm") {
+        tpm_test(&efi).context("QEMU TPM test")?;
+    }
+    if wanted("aarch64") {
+        match qemu::available(Arch::Aarch64) {
+            Ok(()) => aarch64_test().context("QEMU aarch64 test")?,
+            Err(why) => eprintln!("xtask: skipping the aarch64 test: {why}"),
+        }
     }
     if wanted("linux") || wanted("editor") || wanted("snapshots") {
         match linux::find_kernel() {
@@ -1137,6 +1183,309 @@ fn near(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
 }
 
 /// ESP files from borrowed paths and contents.
+/// The password of the lockdown test, and its hash at the lowest
+/// iteration count Catnip takes, so that a debug build checks it quickly.
+const PASSWORD: &str = "meow-meow";
+
+fn lockdown_test(efi: &Path) -> Result<()> {
+    let catnip = std::fs::read(efi)?;
+    let hash = catnip_core::password::Hash::new(PASSWORD.as_bytes(), b"lockdown-test", 1000);
+    let config = format!(
+        "{DEBUG}\n[boot]\ntimeout = -1\n\n[editor]\nmode = \"password\"\npassword = \"{hash}\"\n\n\
+         [discovery]\nhide = [\"auto-*\"]\n\n\
+         [[entry]]\nid = \"locked\"\ntitle = \"Locked\"\nkernel = \"/EFI/test/kernel.efi\"\noptions = \"catnip.test=locked\"\n"
+    );
+    let mut esp = image::catnip_files(efi, Arch::X86_64)?;
+    esp.extend(files(&[(CONFIG_PATH, config.as_bytes()), ("EFI/test/kernel.efi", &catnip)]));
+    let disk = image::write_disk_image(efi, "disk-lockdown.img", &esp, None)?;
+    let mut vm = Vm::start(&disk, qemu::Display::Headless)?;
+
+    vm.expect("CATNIP:EVENT editor-access password", READY_TIMEOUT)?;
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(&ready, &["config=ok", "entries=locked,", "default=locked"])?;
+    eprintln!("xtask: lockdown: a wrong password, then the right one");
+    vm.send(b"e")?;
+    vm.expect("CATNIP:EVENT password-prompt id=locked", STEP_TIMEOUT)?;
+    vm.send(b"not-the-password")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT password-wrong failures=1 wait=1000", STEP_TIMEOUT)?;
+    // Typed during the wait: dropped, so it cannot unlock anything.
+    vm.send(PASSWORD.as_bytes())?;
+    vm.send(ENTER)?;
+    std::thread::sleep(Duration::from_millis(1500));
+    vm.send(PASSWORD.as_bytes())?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT password-ok", STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT editor id=locked line=catnip.test=locked", STEP_TIMEOUT)?;
+    if vm.saw("password-wrong failures=2") {
+        bail!("the password typed during the wait was taken\n{}", vm.tail());
+    }
+    vm.send(CTRL_U)?;
+    vm.send(b"catnip.test=unlocked")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=locked edited", STEP_TIMEOUT)?;
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(&ready, &[r"image=\EFI\test\kernel.efi", "options=catnip.test=unlocked"])?;
+
+    eprintln!("xtask: lockdown: the next boot asks again; Esc goes back");
+    vm.send(b"e")?;
+    vm.expect("CATNIP:EVENT password-prompt id=locked", STEP_TIMEOUT)?;
+    vm.send(b"x")?;
+    vm.send(ESC)?;
+    vm.expect("CATNIP:EVENT password-cancel", STEP_TIMEOUT)?;
+    vm.select("shutdown")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=shutdown", STEP_TIMEOUT)?;
+    vm.expect_clean_exit()?;
+    if let Some(line) = vm.transcript.iter().find(|line| line.contains(PASSWORD) || line.contains("not-the-password")) {
+        bail!("a password reached the serial log: {line}");
+    }
+    eprintln!("xtask: lockdown: the password guards the editor, waits after a failure and is never logged");
+    Ok(())
+}
+
+const SECUREBOOT_CONFIG: &str = r#"
+[boot]
+timeout = -1
+
+[discovery]
+hide = ["auto-windows"]
+
+[[entry]]
+id = "unsigned"
+title = "Unsigned"
+efi = "/EFI/test/unsigned.efi"
+"#;
+
+/// The configuration of the Catnip on XBOOTLDR, which takes that
+/// partition for its ESP.
+const STRICT_CONFIG: &str = r#"
+[boot]
+timeout = -1
+
+[secure_boot]
+policy = "strict"
+"#;
+
+fn secureboot_test(efi: &Path) -> Result<()> {
+    let key = crate::secureboot::test_key(&crate::secureboot_dir())?;
+    let work = efi.with_file_name("secureboot");
+    let catnip = std::fs::read(efi)?;
+    let signed = crate::secureboot::sign(&catnip, &key, &work)?;
+    let uki = pe::add_sections(
+        &catnip,
+        &[(".osrel", b"NAME=\"Signed UKI\"\nID=catnip\n"), (".cmdline", b"catnip.test=uki"), (".linux", b"-")],
+    )?;
+    let signed_uki = crate::secureboot::sign(&uki, &key, &work)?;
+    let mut esp = vec![
+        (format!("EFI/BOOT/{}", Arch::X86_64.removable_name()), signed.clone()),
+        (format!("EFI/catnip/{}", Arch::X86_64.efi_name()), signed.clone()),
+    ];
+    esp.extend(files(&[
+        (CONFIG_PATH, format!("{DEBUG}{SECUREBOOT_CONFIG}").as_bytes()),
+        ("EFI/test/unsigned.efi", &catnip),
+    ]));
+    let xbootldr = files(&[
+        ("catnip.efi", &signed),
+        ("loader/entries/strict.conf", b"title Strict\nlinux /catnip.efi\noptions catnip.test=any-command-line\n"),
+        ("EFI/Linux/signed-uki.efi", &signed_uki),
+        (CONFIG_PATH, format!("{DEBUG}{STRICT_CONFIG}").as_bytes()),
+    ]);
+    let disk = image::write_disk_image(efi, "disk-secureboot.img", &esp, Some(&xbootldr))?;
+    let qemu = qemu::Qemu::new(Arch::X86_64, &disk, qemu::Display::Headless)?.secure_boot(&key)?;
+    let mut vm = Vm::spawn(&qemu)?;
+
+    let security = vm.expect("CATNIP:EVENT security", READY_TIMEOUT)?;
+    if !security.contains("secure-boot=enabled") {
+        bail!("this OVMF does not enforce Secure Boot with the enrolled key: {security}");
+    }
+    expect_in(&security, &["policy=relaxed", "shim=none"])?;
+    vm.expect("CATNIP:EVENT editor-access off", STEP_TIMEOUT)?;
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(&ready, &["entries=unsigned,", ",strict,", ",signed-uki.efi,"])?;
+
+    eprintln!("xtask: secureboot: the unsigned image is refused");
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=unsigned", STEP_TIMEOUT)?;
+    let failed = vm.expect("CATNIP:EVENT boot-failed id=unsigned", STEP_TIMEOUT)?;
+    if !["SECURITY_VIOLATION", "ACCESS_DENIED"].iter().any(|status| failed.contains(status)) {
+        bail!("wanted a Secure Boot refusal, got: {failed}");
+    }
+    vm.send(b"x")?;
+
+    eprintln!("xtask: secureboot: a signed kernel boots with any command line (relaxed)");
+    vm.select("strict")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=strict", STEP_TIMEOUT)?;
+    let security = vm.expect("CATNIP:EVENT security", READY_TIMEOUT)?;
+    expect_in(&security, &["secure-boot=enabled", "policy=strict"])?;
+    vm.expect(
+        r#"CATNIP:EVENT problem warning catnip.toml: secure_boot.policy = "strict" hides 1 entry"#,
+        STEP_TIMEOUT,
+    )?;
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(&ready, &[r"image=\catnip.efi", "options=catnip.test=any-command-line"])?;
+    if ready.contains("entries=strict") || ready.contains(",strict,") {
+        bail!("strict policy left the Linux entry in the menu: {ready}");
+    }
+
+    eprintln!("xtask: secureboot: strict, the signed UKI boots");
+    expect_in(&ready, &["entries=signed-uki.efi,", "default=signed-uki.efi"])?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=signed-uki.efi", STEP_TIMEOUT)?;
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(&ready, &[r"image=\EFI\Linux\signed-uki.efi"])?;
+    vm.select("shutdown")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=shutdown", STEP_TIMEOUT)?;
+    vm.expect_clean_exit()?;
+    eprintln!("xtask: secureboot: signed images boot, unsigned ones are refused, strict hides Linux entries");
+    Ok(())
+}
+
+const TPM_CONFIG: &str = r#"
+[boot]
+timeout = -1
+
+[discovery]
+hide = ["auto-*"]
+
+[[entry]]
+id = "kernel"
+title = "Kernel"
+kernel = "/EFI/test/kernel.efi"
+options = "catnip.test=measured"
+"#;
+
+fn tpm_test(efi: &Path) -> Result<()> {
+    let catnip = std::fs::read(efi)?;
+    let config = format!("{DEBUG}{TPM_CONFIG}");
+    let mut esp = image::catnip_files(efi, Arch::X86_64)?;
+    esp.extend(files(&[(CONFIG_PATH, config.as_bytes()), ("EFI/test/kernel.efi", &catnip)]));
+    let disk = image::write_disk_image(efi, "disk-tpm.img", &esp, None)?;
+
+    eprintln!("xtask: tpm: no TPM, nothing measured");
+    let mut vm = Vm::start(&disk, qemu::Display::Headless)?;
+    vm.expect("CATNIP:EVENT tpm banks=0", READY_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    if vm.saw("CATNIP:EVENT measured") {
+        bail!("measured without a TPM\n{}", vm.tail());
+    }
+    vm.select("shutdown")?;
+    vm.send(ENTER)?;
+    vm.expect_clean_exit()?;
+    drop(vm);
+
+    let Some(swtpm) = Swtpm::start(&efi.with_file_name("swtpm"))? else {
+        eprintln!("xtask: tpm: skipping the measurements: swtpm is not installed");
+        return Ok(());
+    };
+    eprintln!("xtask: tpm: a software TPM 2.0, the configuration and the command line measured");
+    let mut vm = Vm::start_with(&disk, qemu::Display::Headless, &swtpm.qemu_args())?;
+    let banks = vm.expect("CATNIP:EVENT tpm banks=", READY_TIMEOUT)?;
+    if banks.trim_end().ends_with("banks=0") {
+        bail!("swtpm is running but Catnip saw no TPM: {banks}");
+    }
+    let config_sha = catnip_core::sha256::hex(&catnip_core::sha256::digest(config.as_bytes()));
+    vm.expect(&format!("CATNIP:EVENT measured pcr=5 what=config sha256={config_sha}"), STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=kernel", STEP_TIMEOUT)?;
+    let cmdline: Vec<u8> = "catnip.test=measured".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let cmdline_sha = catnip_core::sha256::hex(&catnip_core::sha256::digest(&cmdline));
+    vm.expect(&format!("CATNIP:EVENT measured pcr=12 what=cmdline sha256={cmdline_sha}"), STEP_TIMEOUT)?;
+    vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    vm.select("shutdown")?;
+    vm.send(ENTER)?;
+    vm.expect_clean_exit()?;
+    eprintln!("xtask: tpm: PCR 5 has the configuration and PCR 12 the command line, as the test hashed them");
+    Ok(())
+}
+
+/// A software TPM 2.0 for QEMU, stopped on drop.
+struct Swtpm {
+    child: Child,
+    socket: std::path::PathBuf,
+}
+
+impl Swtpm {
+    /// `None` if swtpm is not installed.
+    fn start(dir: &Path) -> Result<Option<Self>> {
+        if std::process::Command::new("swtpm").arg("--version").output().is_err() {
+            return Ok(None);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
+        let socket = dir.join("swtpm.sock");
+        let child = std::process::Command::new("swtpm")
+            .arg("socket")
+            .arg("--tpm2")
+            .arg("--tpmstate")
+            .arg(format!("dir={}", dir.display()))
+            .arg("--ctrl")
+            .arg(format!("type=unixio,path={}", socket.display()))
+            .stdout(Stdio::null())
+            .spawn()
+            .context("starting swtpm")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            if Instant::now() >= deadline {
+                bail!("swtpm did not create {}", socket.display());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(Some(Self { child, socket }))
+    }
+
+    fn qemu_args(&self) -> Vec<String> {
+        [
+            "-chardev",
+            &format!("socket,id=chrtpm,path={}", self.socket.display()),
+            "-tpmdev",
+            "emulator,id=tpm0,chardev=chrtpm",
+            "-device",
+            "tpm-tis,tpmdev=tpm0",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+    }
+}
+
+impl Drop for Swtpm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn aarch64_test() -> Result<()> {
+    let efi = build::build(&BuildArgs { release: false, arch: Arch::Aarch64 })?;
+    let catnip = std::fs::read(&efi)?;
+    let config = format!(
+        "{DEBUG}\n[boot]\ntimeout = -1\n\n[[entry]]\nid = \"copy\"\ntitle = \"A copy\"\nefi = \"/EFI/test/copy.efi\"\noptions = \"catnip.test=aarch64\"\n"
+    );
+    let mut esp = image::catnip_files(&efi, Arch::Aarch64)?;
+    esp.extend(files(&[(CONFIG_PATH, config.as_bytes()), ("EFI/test/copy.efi", &catnip)]));
+    let disk = image::write_disk_image(&efi, "disk-aarch64.img", &esp, None)?;
+    let qemu = qemu::Qemu::new(Arch::Aarch64, &disk, qemu::Display::Headless)?;
+    let mut vm = Vm::spawn(&qemu)?;
+    // TCG emulating another architecture: the firmware takes its time.
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT * 2)?;
+    expect_in(&ready, &[r"image=\EFI\BOOT\BOOTAA64.EFI", "entries=copy,", "default=copy"])?;
+    vm.expect("CATNIP:EVENT display text", STEP_TIMEOUT)?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=copy", STEP_TIMEOUT)?;
+    let ready = vm.expect("CATNIP:EVENT ready", READY_TIMEOUT)?;
+    expect_in(&ready, &[r"image=\EFI\test\copy.efi", "options=catnip.test=aarch64"])?;
+    vm.select("shutdown")?;
+    vm.send(ENTER)?;
+    vm.expect("CATNIP:EVENT boot id=shutdown", STEP_TIMEOUT)?;
+    vm.expect_clean_exit()?;
+    eprintln!("xtask: aarch64: Catnip boots, chainloads and shuts down on QEMU virt with AAVMF");
+    Ok(())
+}
+
 fn files(list: &[(&str, &[u8])]) -> Vec<EspFile> {
     list.iter().map(|(path, data)| ((*path).to_owned(), data.to_vec())).collect()
 }
@@ -1166,7 +1515,11 @@ impl Vm {
     }
 
     fn start_with(disk: &Path, display: qemu::Display, extra: &[String]) -> Result<Self> {
-        let mut cmd = qemu::Qemu::new(Arch::X86_64, disk, display)?.extra_args(extra).command()?;
+        Self::spawn(&qemu::Qemu::new(Arch::X86_64, disk, display)?.extra_args(extra))
+    }
+
+    fn spawn(qemu: &qemu::Qemu) -> Result<Self> {
+        let mut cmd = qemu.command()?;
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
