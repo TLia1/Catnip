@@ -9,8 +9,6 @@ on:
     paths: ["crates/catnip-core/**", "crates/catnip-ui/**", "third_party/**", "fuzz/**", ".github/workflows/fuzz.yml"]
   pull_request:
     paths: ["crates/catnip-core/**", "crates/catnip-ui/**", "third_party/**", "fuzz/**", ".github/workflows/fuzz.yml"]
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       time:
