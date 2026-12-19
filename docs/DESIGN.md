@@ -340,11 +340,31 @@ Catnip never implements an OS boot protocol itself: every entry kind ends in `Lo
 3. **Set the command line**: write it as a NUL-terminated UCS-2 string into the new image's `LoadedImage.LoadOptions`, with `LoadOptionsSize` in bytes.
 4. **Serve the initrds**: create a handle with the device path `VenMedia(5568e427-68fc-4f3d-ac74-ca555231cc68)/End` (`LINUX_EFI_INITRD_MEDIA_GUID`). Install `EFI_LOAD_FILE2_PROTOCOL` on it; it returns all initrds concatenated, microcode first. The stub asks once for the size, then for the data. Linux 5.8 and later use this path on x86 and arm64.
 5. **Write Boot Loader Interface variables**: `LoaderEntrySelected`, `LoaderTimeExecUSec` and the rest (see [Persistence](#persistence-and-the-boot-loader-interface)).
-6. **Free UI memory**: back buffer, glyph cache, decoded images. Leave the last frame on screen, or clear to the theme's background colour for a flicker-free handoff.
+6. **Free UI memory**: back buffer, glyph cache, decoded images. The [handoff frame](#handoff) is drawn just before `StartImage`.
 7. **Re-arm the watchdog** with `SetWatchdogTimer(300, …)`. Catnip disables it while the menu is open; re-arming means a kernel that hangs before `ExitBootServices` resets the machine instead of freezing.
 8. **`StartImage`**. On return: uninstall the LoadFile2 handle, unload the image, show the error, go back to the menu.
 
 Kernels older than 5.8 need the legacy fallback: an `initrd=\path` argument appended to the command line, which only works for files on the kernel's own volume. Catnip offers it behind a per-entry `legacy_initrd = true` key.
+
+### Handoff
+
+The last frame Catnip shows is the first one the OS's boot splash finds, and a splash that knows exactly what it is can draw it again, pixel for pixel, and go on from there with no visible change. So Catnip does not clear the screen before `StartImage`: it draws a handoff frame, chosen by `display.handoff`, and says in a volatile EFI variable what it drew. Mlem, the boot splash of the same family, reads it (Mlem's `docs/design/handoff.md`).
+
+| `display.handoff` | The frame |
+| --- | --- |
+| `"firmware"`, the default | Black, with the firmware's logo from the ACPI BGRT where the BGRT says, if its status says it was displayed and not turned, the mode is the firmware's, and the logo fits; otherwise centred |
+| `"color"` | The theme's `[handoff]` colour |
+| `"image"` | That colour, and the theme's handoff picture for the scale, centred, unscaled |
+| `"black"` | Black |
+
+- **One formula.** The picture is blended on the colour as `(p × a + c × (255 − a) + 127) / 255`, per channel, with straight alpha on 8-bit sRGB values: no scaling, no gamma, no premultiplied rounding. Mlem uses the same; `cargo xtask golden` in Mlem compares the two, pixel for pixel. The firmware's logo, a BMP, is opaque.
+- **The same file.** Only PNGs of 8 bits a channel or with a palette are taken, and no transparent colour outside a palette, so that every decoder reads the same pixels. `catnipctl handoff` names the files and their SHA-256, for the splash to bundle them.
+- **`CatnipHandoff-fc5bb4a2-d358-4229-b701-c4f8d1c51ee2`**, written with `BOOTSERVICE_ACCESS | RUNTIME_ACCESS` and so gone at the next reset: 72 bytes, little-endian. Version 1; flags (bit 0: Catnip drew the frame, bit 1: there is a picture); the mode's width and height; the colour as `0x00RRGGBB`; where the picture came from (0 none, 1 the firmware's logo, 2 the theme); its rectangle; the SHA-256 of its file, or of the BGRT's image.
+- **The mode.** With a hidden menu, Catnip opens GOP for the handoff frame alone, in `display.resolution`; with the menu open, it keeps the menu's mode. The firmware's mode is read before anything changes it: the BGRT's offsets are only good in it.
+- **Without GOP**, Catnip clears the text console as before, and deletes the variable, so that nothing says a frame is there.
+- **If the boot fails**, `StartImage` returns, and the menu is drawn again in full over the handoff frame.
+
+Painting it takes about 4 ms in QEMU, and with a change of mode about 19 ms.
 
 ### Unified Kernel Images
 
@@ -571,7 +591,7 @@ Themes use logical pixels. `display.scale = "auto"` picks 1 up to 1200 physical 
 | --- | --- |
 | Firmware handoff → first frame | under 300 ms in QEMU/OVMF, under 500 ms on hardware |
 | Key press → updated frame | under 16 ms |
-| Hidden menu, timeout 0 → `StartImage` | under 50 ms, with no graphics initialised |
+| Hidden menu, timeout 0 → `StartImage` | under 50 ms, with no graphics but the handoff frame |
 | `catnipx64.efi` size | under 2 MiB |
 
 Animations are out of 1.0, except a countdown bar. Later, an optional fade with a fixed frame budget, switched off by `display.animations = false`.
@@ -977,6 +997,7 @@ Three programs surround the bootloader: `catnipctl` manages it from Linux, `catn
 | `catnipctl overrides list \| clear \| promote ID` | Manages command-line edits saved from the menu |
 | `catnipctl rollback NUMBER` | Makes a snapshot the root again (renaming subvolumes, or `snapper rollback` on the default-subvolume layout), restores its kernel, and resyncs snapshots |
 | `catnipctl doctor` | Checks ESP free space, store size, missing files, the overlay hook in the initramfs, Secure Boot keys |
+| `catnipctl handoff [--esp DIR]` | Prints the [handoff frame](#handoff) of the next boot, and the files of its picture with their SHA-256, as TOML |
 
 Install safety: `install` adds Catnip as an extra NVRAM entry at the end of the boot order, so the current bootloader stays first; `--bootnext` boots Catnip once, and `--set-first` makes it the default.
 
@@ -992,6 +1013,7 @@ Install safety: `install` adds Catnip as an extra NVRAM entry at the end of the 
 - A desktop window (`minifb`, loading X11 or Wayland at run time) that drives `catnip-ui`'s `Gui` and `catnip-core`'s `Menu` directly, over fixture entries from a TOML file; drawing needs no `Platform`. The fixtures may carry a snapshot manifest's `[[group]]` and `[[snapshot]]` tables, which attach as at boot.
 - Hot reload on file change, keyboard navigation, resolution and scale presets.
 - `--screenshot out.png` renders one frame headless, for CI golden tests and the theme gallery.
+- `--handoff MODE` draws the [handoff frame](#handoff) instead, with `--variable FILE` for the bytes of `CatnipHandoff`, and `--bgrt FILE`, `--bgrt-at X,Y` and `--firmware-size WxH` standing in for the firmware's logo and mode.
 
 ### xtask
 

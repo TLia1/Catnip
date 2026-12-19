@@ -14,7 +14,6 @@ use catnip_core::entry::{EfiPath, Entry, EntryKind, VolumeRef};
 use catnip_core::menu::ErrorReport;
 use log::{info, warn};
 use uefi::boot::{self, LoadImageSource};
-use uefi::proto::console::text::Color;
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::runtime::{self, ResetType, VariableAttributes, VariableVendor};
 use uefi::{CStr16, CString16, Handle, Status, cstr16};
@@ -22,7 +21,7 @@ use uefi::{CStr16, CString16, Handle, Status, cstr16};
 use crate::initrd::Initrd;
 use crate::shim::{self, Shim};
 use crate::volume::{self, FileError};
-use crate::{clock, screen, tpm};
+use crate::{clock, tpm};
 
 /// Watchdog code for `SetWatchdogTimer`; 0x0000–0xFFFF are the firmware's.
 const WATCHDOG_CODE: u64 = 0x1_0000;
@@ -81,18 +80,19 @@ struct Ctx<'a> {
 }
 
 /// Boots `entry`, through `shim`'s checks if it is an older one. Returns
-/// only if that failed.
-pub fn boot(entry: &Entry, shim: Shim) -> Failure {
+/// only if that failed. `leave` puts the handoff frame on screen, just
+/// before `StartImage` (DESIGN.md, Handoff).
+pub fn boot(entry: &Entry, shim: Shim, leave: &mut dyn FnMut()) -> Failure {
     let ctx = Ctx { entry, shim };
     match &entry.kind {
         EntryKind::Linux { volume, kernel, initrds, cmdline, legacy_initrd } => {
-            linux(ctx, volume, kernel, initrds, &linux_cmdline(cmdline, initrds, *legacy_initrd))
+            linux(ctx, volume, kernel, initrds, &linux_cmdline(cmdline, initrds, *legacy_initrd), leave)
         }
         EntryKind::Uki { volume, path, cmdline, .. } => {
-            efi_app(ctx, volume, path, cmdline.as_deref(), "Unified Kernel Image", MAX_UKI)
+            efi_app(ctx, volume, path, cmdline.as_deref(), "Unified Kernel Image", MAX_UKI, leave)
         }
         EntryKind::Efi { volume, path, args } => {
-            efi_app(ctx, volume, path, args.as_deref(), "EFI application", MAX_EFI_APP)
+            efi_app(ctx, volume, path, args.as_deref(), "EFI application", MAX_EFI_APP, leave)
         }
         EntryKind::FirmwareSetup => firmware_setup(),
         EntryKind::Reboot => reset(ResetType::COLD),
@@ -118,7 +118,14 @@ fn linux_cmdline(cmdline: &str, initrds: &[EfiPath], legacy: bool) -> String {
 /// the initrds over LoadFile2. Initrds are read from the kernel's volume,
 /// as the Boot Loader Specification requires, and before anything is loaded,
 /// so that a missing file is reported here rather than as a kernel panic.
-fn linux(ctx: Ctx<'_>, volume: &VolumeRef, kernel: &EfiPath, initrds: &[EfiPath], cmdline: &str) -> Failure {
+fn linux(
+    ctx: Ctx<'_>,
+    volume: &VolumeRef,
+    kernel: &EfiPath,
+    initrds: &[EfiPath],
+    cmdline: &str,
+    leave: &mut dyn FnMut(),
+) -> Failure {
     let volume = match volume::resolve(volume, kernel) {
         Ok(handle) => handle,
         Err(e) => return Failure::file("kernel", kernel, &e),
@@ -158,7 +165,7 @@ fn linux(ctx: Ctx<'_>, volume: &VolumeRef, kernel: &EfiPath, initrds: &[EfiPath]
     };
     info!("starting {kernel} with command line: {cmdline}");
     measure_cmdline(ctx, Some(cmdline));
-    let failure = start(image, kernel);
+    let failure = start(image, kernel, leave);
     drop(initrd);
     failure
 }
@@ -166,7 +173,15 @@ fn linux(ctx: Ctx<'_>, volume: &VolumeRef, kernel: &EfiPath, initrds: &[EfiPath]
 /// Any other EFI application: a UKI, Windows Boot Manager, another loader,
 /// a tool. A UKI's stub takes `args` as the command line in place of its
 /// embedded one, unless Secure Boot is on.
-fn efi_app(ctx: Ctx<'_>, volume: &VolumeRef, path: &EfiPath, args: Option<&str>, what: &str, max: usize) -> Failure {
+fn efi_app(
+    ctx: Ctx<'_>,
+    volume: &VolumeRef,
+    path: &EfiPath,
+    args: Option<&str>,
+    what: &str,
+    max: usize,
+    leave: &mut dyn FnMut(),
+) -> Failure {
     let volume = match volume::resolve(volume, path) {
         Ok(handle) => handle,
         Err(e) => return Failure::file(what, path, &e),
@@ -190,7 +205,7 @@ fn efi_app(ctx: Ctx<'_>, volume: &VolumeRef, path: &EfiPath, args: Option<&str>,
         None => info!("starting {path}"),
     }
     measure_cmdline(ctx, args);
-    start(image, path)
+    start(image, path, leave)
 }
 
 /// Measures the command line handed over, into PCR 12, the way
@@ -251,14 +266,11 @@ fn set_load_options(image: Handle, options: &CStr16) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Hands over to the image. Comes back only if it failed or exited.
-fn start(image: Handle, path: &EfiPath) -> Failure {
+/// Hands over to the image, after the handoff frame. Comes back only if
+/// it failed or exited.
+fn start(image: Handle, path: &EfiPath, leave: &mut dyn FnMut()) -> Failure {
     info!("handing over at {} us", clock::now_us());
-    // Leave a clean screen to whatever runs next.
-    screen::with(|out| {
-        let _ = out.set_color(Color::LightGray, Color::Black);
-        let _ = out.clear();
-    });
+    leave();
     crate::vars::set_volatile_str(catnip_core::bli::LOADER_TIME_EXEC_USEC, &format!("{}", clock::since_reset_us()));
     if let Err(e) = boot::set_watchdog_timer(WATCHDOG_SECS, WATCHDOG_CODE, None) {
         warn!("could not arm the watchdog: {e}");

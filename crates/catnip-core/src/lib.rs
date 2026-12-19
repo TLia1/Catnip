@@ -27,6 +27,7 @@ pub mod editor;
 pub mod entry;
 pub mod glob;
 pub mod guid;
+pub mod handoff;
 pub mod initrd;
 pub mod key;
 pub mod lockdown;

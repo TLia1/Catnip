@@ -31,6 +31,8 @@ mod paint;
 mod panels;
 mod place;
 
+pub(crate) use look::colour_of;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -248,6 +250,12 @@ impl Gui {
     }
 
     /// Paints the screen black, before handing it to an operating system.
+    /// Something else will draw on the screen: the next frame is drawn
+    /// whole, as the first was.
+    pub fn forget(&mut self) {
+        self.base = None;
+    }
+
     pub fn clear(&mut self, display: &mut dyn Display) {
         self.comp.base().clear(Color::BLACK);
         self.base = None;

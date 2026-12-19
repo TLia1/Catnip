@@ -205,9 +205,9 @@ fn run_on(
 }
 
 /// The ESP for the theme loader.
-struct EspFiles<'a> {
-    storage: &'a HostStorage,
-    esp: Option<usize>,
+pub(crate) struct EspFiles<'a> {
+    pub storage: &'a HostStorage,
+    pub esp: Option<usize>,
 }
 
 impl catnip_ui::Files for EspFiles<'_> {

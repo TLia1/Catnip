@@ -5,7 +5,7 @@ Catnip reads one file, `/EFI/catnip/catnip.toml` on the ESP it was started from.
 - [The file at a glance](#the-file-at-a-glance)
 - [When something is wrong](#when-something-is-wrong)
 - [`[boot]`](#boot): timeout, default entry, hidden menu, boot counting
-- [`[display]`](#display): theme, resolution, scale
+- [`[display]`](#display): theme, resolution, scale, the frame left for the OS
 - [`[theme_overrides]`](#theme_overrides)
 - [`[editor]`](#editor)
 - [`[discovery]`](#discovery): what the menu finds on its own
@@ -34,6 +34,7 @@ counting = false           # Automatic Boot Assessment (renames arch+3-0.conf)
 # theme = "default-list"   # a folder in /EFI/catnip/themes, or a built-in theme
 resolution = "native"      # "native", "keep" or "1920x1080"
 scale = "auto"             # "auto" or 0.5 to 8
+handoff = "firmware"       # the last frame before the OS: "firmware", "color", "image" or "black"
 animations = false         # reserved
 
 [theme_overrides]          # merged over the theme, see themes.md
@@ -133,9 +134,12 @@ The OS can override `default` and `timeout` for one or every boot through the [B
 | `theme` | string | `"default-list"` | A folder name in `/EFI/catnip/themes/`, or a built-in theme: `default-list` or `default-grid`. A folder on the ESP with a built-in's name replaces it. See [themes.md](themes.md). |
 | `resolution` | string | `"native"` | `"native"`: the display's preferred mode (from EDID), else the firmware's current one. `"keep"`: the mode the firmware left. `"1920x1080"`: that mode, if the adapter offers it. |
 | `scale` | `"auto"` or number | `"auto"` | How large one logical pixel of the theme is. `"auto"` is 1 up to 1200 pixels tall, 1.5 up to 1800, 2 above. A number from 0.5 to 8 fixes it. |
+| `handoff` | string | `"firmware"` | What Catnip leaves on the screen when it starts the OS, for a boot splash such as Mlem to take over. `"firmware"`: black, with the firmware's logo where the firmware drew it (from the ACPI BGRT), or centred if the mode has changed. `"color"`: the theme's [`[handoff]`](themes.md#handoff) colour. `"image"`: that colour and the theme's handoff picture, unscaled, centred. `"black"`: black. Catnip also writes what it drew into a volatile EFI variable, `CatnipHandoff`; see [DESIGN.md](DESIGN.md#handoff). |
 | `animations` | boolean | `false` | Reserved. |
 
-Without a Graphics Output Protocol (`-vga none` in QEMU, a serial console, some servers), Catnip draws a text menu instead, and `[display]` does not apply.
+Without a Graphics Output Protocol (`-vga none` in QEMU, a serial console, some servers), Catnip draws a text menu instead, and `[display]` does not apply: it clears the console before the OS, and leaves no handoff variable.
+
+The handoff frame is drawn with a hidden menu too, so `"firmware"`, the default, keeps the machine's own logo on screen from power-on into the OS. With `"image"`, the picture is the size it is to have on that screen; `sudo catnipctl handoff` shows what the next boot will draw.
 
 ## `[theme_overrides]`
 

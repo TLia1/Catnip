@@ -1,7 +1,7 @@
 //! `catnipctl`: manage the Catnip bootloader from Linux.
 //!
 //! `install`, `update`, `status`, `check`, `entries`, `overrides`,
-//! `snapshots`, `rollback` and `password`. See `docs/DESIGN.md`, Tooling.
+//! `snapshots`, `rollback`, `password` and `handoff`. See `docs/DESIGN.md`, Tooling.
 
 #![forbid(unsafe_code)]
 
@@ -9,6 +9,7 @@ mod boot_menu;
 mod check;
 mod efivars;
 mod entries;
+mod handoff;
 mod install;
 mod overrides;
 mod password;
@@ -35,6 +36,7 @@ commands:
   snapshots  sync, capture, list or gc the snapshots Catnip boots
   rollback   make a snapshot the system again
   password   hash a password for the editor's lockdown (editor.password)
+  handoff    the frame Catnip leaves for the OS, and its pictures
 
 Each command has --help.
 
@@ -101,6 +103,7 @@ fn main() -> ExitCode {
         Some("password") => {
             simple(&args, password::USAGE, "password", |a| password::run(&password::Options::parse(a)?))
         }
+        Some("handoff") => simple(&args, handoff::USAGE, "handoff", |a| handoff::run(&handoff::parse(a)?)),
         Some("rollback") => {
             if args[1..].iter().any(|a| a == "--help" || a == "-h") {
                 print!("{}", rollback::USAGE);

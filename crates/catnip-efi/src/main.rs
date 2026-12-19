@@ -20,6 +20,10 @@
 //! and the `d` key's default in NVRAM, and with `boot.counting` renames a
 //! boot-counted entry before booting it.
 //!
+//! Before `StartImage` it leaves the handoff frame that `display.handoff`
+//! asks for, and says what it is in `CatnipHandoff`, so that a splash such
+//! as Mlem can go on from it ([`handoff`]; the BGRT through [`acpi`]).
+//!
 //! Hardening (M8): a `.sbat` section for shim ([`sbat`]), kernels checked
 //! through shim's protocol when shim started Catnip ([`shim`]), the
 //! editor's lockdown and `secure_boot.policy`
@@ -36,11 +40,15 @@
 extern crate alloc;
 
 #[cfg(target_os = "uefi")]
+mod acpi;
+#[cfg(target_os = "uefi")]
 mod boot;
 #[cfg(target_os = "uefi")]
 mod clock;
 #[cfg(target_os = "uefi")]
 mod gop;
+#[cfg(target_os = "uefi")]
+mod handoff;
 #[cfg(target_os = "uefi")]
 mod initrd;
 #[cfg(target_os = "uefi")]
@@ -97,6 +105,7 @@ mod app {
     use uefi::{Handle, Status, boot, cstr16, system};
 
     use crate::gop::Gop;
+    use crate::handoff::Handoff;
     use crate::input::{self, Event, Events, TICK};
     use crate::shim::{self, Shim};
     use crate::tui::Tui;
@@ -133,6 +142,8 @@ mod app {
             system::firmware_revision(),
             system::uefi_revision()
         );
+        // Before Catnip sets a mode of its own: the firmware's logo is in this one.
+        let firmware_mode = Gop::current_size();
         let secure_boot = secure_boot_state();
         info!("secure boot: {secure_boot}");
         info!("clock: {} ticks/us", clock::ticks_per_us());
@@ -330,11 +341,13 @@ mod app {
             }
             logger::test_event(&format!("boot id={}{}", entry.id, if edited { " edited" } else { "" }));
             before_boot(&entry, &config);
+            let menu_open = matches!(ui, Some(Ui::Graphics(..)));
+            let mut handoff = Handoff::prepare(&config, esp, firmware_mode, menu_open);
             if let Some(ui) = &mut ui {
                 ui.before_boot();
             }
             events.pause();
-            let failure = boot_paths::boot(&entry, shim);
+            let failure = boot_paths::boot(&entry, shim, &mut || handoff.show());
             events.resume();
             warn!("booting {} failed: {} ({})", entry.id, failure.summary, failure.status);
             logger::test_event(&format!("boot-failed id={} status={}", entry.id, failure.status));
@@ -364,10 +377,11 @@ mod app {
             }
         }
 
-        /// Leaves a black screen to whatever boots next.
+        /// The handoff frame goes over the menu: if the boot fails, the
+        /// menu is drawn whole again.
         fn before_boot(&mut self) {
-            if let Self::Graphics(gui, gop) = self {
-                gui.clear(gop);
+            if let Self::Graphics(gui, _) = self {
+                gui.forget();
             }
         }
     }

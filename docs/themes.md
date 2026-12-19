@@ -86,6 +86,7 @@ cargo run -p catnip-preview -- themes/default-grid
 | `--config FILE` | Reads a `catnip.toml`'s `display.theme` and `[theme_overrides]` |
 | `--fixtures FILE` | Replaces the sample menu ([the default one](../crates/catnip-preview/fixtures/default.toml)) |
 | `--screenshot out.png --size 3840x2160` | Writes one frame without a window |
+| `--handoff MODE` | With `--screenshot`, draws the [handoff frame](#handoff) of `display.handoff = MODE` instead of the menu. `--variable FILE` also writes the 72 bytes of `CatnipHandoff`; for `"firmware"`, `--bgrt FILE` is the firmware's logo, a BMP, `--bgrt-at X,Y` where the firmware put it, and `--firmware-size WxH` the firmware's mode |
 | `--check` | Prints the theme's problems |
 
 ## The theme folder
@@ -203,6 +204,25 @@ You can add your own names and use them in the theme.
 | `image` | file | none | An image over the colour. `""` removes a parent's image. |
 | `fit` | string | `"cover"` | `"cover"` fills the screen and crops; `"contain"` fits inside; `"stretch"`; `"center"` at its own size; `"tile"` |
 | `overlay` | paint | none | A tint over the image, for contrast: `"$bg/60"` |
+
+## `[handoff]`
+
+The frame Catnip leaves on the screen when it starts the OS, with `display.handoff = "color"` or `"image"` ([configuration.md](configuration.md#display)). A boot splash such as Mlem draws the same frame again, pixel for pixel, so it is simple on purpose: one colour, and at most one picture, never scaled.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `color` | colour | `[background]`'s colour if it is one colour, else `$bg` | The colour all over. Its alpha is ignored |
+| `image` | file | none | A PNG in the theme's folder, drawn at its own size in the middle of the screen, over the colour |
+
+The picture may come in more sizes, beside it: `logo.png`, then `logo@2x.png`, `logo@3x.png` and `logo@4x.png`. Catnip takes the one for its [scale](configuration.md#display), rounded down, or the next smaller one there is. It has to be a PNG of 8 bits a channel, or with a palette, and may have alpha; one with 16 bits a channel, or with a transparent colour outside a palette, is refused, because decoders do not all read those the same way. A built-in image (`@…`) cannot be the handoff picture: the boot splash has to have the same file.
+
+```toml
+[handoff]
+color = "#1e1e2e"
+image = "logo.png"
+```
+
+`sudo catnipctl handoff` prints the colour and each file, with its size and SHA-256, as the next boot will draw them; `catnip-preview --handoff image --screenshot frame.png` draws the frame.
 
 ## `[fonts]`
 

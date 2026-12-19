@@ -67,6 +67,11 @@ impl Canvas {
         &self.pixels
     }
 
+    /// The pixels to write, premultiplied, row after row.
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        &mut self.pixels
+    }
+
     #[must_use]
     pub fn pixel(&self, x: i32, y: i32) -> u32 {
         if self.bounds().contains(x, y) { self.pixels[self.index(x, y)] } else { 0 }

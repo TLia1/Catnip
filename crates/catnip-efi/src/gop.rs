@@ -77,6 +77,14 @@ impl Gop {
         Some(Self { gop, width, height })
     }
 
+    /// The mode the screen is in, without setting one: at the start, the
+    /// one the firmware left (its logo's, in [`crate::handoff`]).
+    pub fn current_size() -> Option<(u32, u32)> {
+        let gop = volume::open_shared::<GraphicsOutput>(gop_handle()?).ok()?;
+        let (width, height) = gop.current_mode_info().resolution();
+        Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }

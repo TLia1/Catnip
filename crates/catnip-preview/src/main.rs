@@ -1,7 +1,9 @@
 //! `catnip-preview`: a Catnip theme on the desktop, drawn by the
 //! bootloader's own code over a fixture menu (DESIGN.md, Previewing).
 //! In a window it reloads when the theme's files change; with
-//! `--screenshot` it writes one frame and exits.
+//! `--screenshot` it writes one frame and exits. With `--handoff`, that
+//! frame is the handoff frame Catnip leaves for the OS (DESIGN.md,
+//! Handoff), and `--variable` writes the `CatnipHandoff` that describes it.
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +34,14 @@ from --config, else default-list.
   --screenshot FILE  write one frame as a PNG and exit, without a window
   --check            print the theme's problems and exit: 1 if any
 
+  --handoff MODE     with --screenshot: the handoff frame instead of the
+                     menu, for display.handoff = MODE (firmware, color,
+                     image, black; default: --config's)
+  --bgrt FILE        the firmware's logo, a BMP, for --handoff firmware
+  --bgrt-at X,Y      where the firmware put it (default: not on screen)
+  --firmware-size WxH  the firmware's mode, if Catnip changed it
+  --variable FILE    write the CatnipHandoff variable's 72 bytes
+
 In the window: the arrows, Enter, E, L, P and Esc work as in Catnip;
 F5 reloads (it also reloads by itself when a theme file changes), F6
 cycles the size presets, F7 the scales. Booting prints the entry's id.
@@ -48,6 +58,11 @@ pub struct Args {
     pub scale: Option<Scale>,
     pub screenshot: Option<PathBuf>,
     pub check: bool,
+    pub handoff: Option<catnip_core::handoff::Mode>,
+    pub bgrt: Option<PathBuf>,
+    pub bgrt_at: Option<(u32, u32)>,
+    pub firmware_size: Option<(u32, u32)>,
+    pub variable: Option<PathBuf>,
 }
 
 impl Args {
@@ -85,6 +100,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
         scale: None,
         screenshot: None,
         check: false,
+        handoff: None,
+        bgrt: None,
+        bgrt_at: None,
+        firmware_size: None,
+        variable: None,
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -121,6 +141,26 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--screenshot" => out.screenshot = Some(value()?.into()),
             "--check" => out.check = true,
+            "--handoff" => {
+                let v = value()?;
+                let modes = catnip_core::handoff::Mode::NAMES;
+                let mode = modes.iter().find(|(name, _)| *name == v).map(|(_, mode)| *mode);
+                out.handoff = Some(
+                    mode.ok_or_else(|| format!("--handoff: expected firmware, color, image or black, found `{v}`"))?,
+                );
+            }
+            "--bgrt" => out.bgrt = Some(value()?.into()),
+            "--bgrt-at" => {
+                let v = value()?;
+                let at = v.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+                out.bgrt_at = Some(at.ok_or_else(|| format!("--bgrt-at: expected X,Y, found `{v}`"))?);
+            }
+            "--firmware-size" => {
+                let v = value()?;
+                out.firmware_size =
+                    Some(parse_size(&v).ok_or_else(|| format!("--firmware-size: expected WIDTHxHEIGHT, found `{v}`"))?);
+            }
+            "--variable" => out.variable = Some(value()?.into()),
             _ if name.starts_with('-') => return Err(format!("unknown argument `{arg}`")),
             _ if out.theme.is_some() => return Err(format!("one theme at a time: `{arg}`")),
             _ => {
@@ -177,6 +217,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let handoff = args.handoff.or_else(|| {
+        (args.variable.is_some()).then(|| args.config.as_ref().map(|c| c.display.handoff).unwrap_or_default())
+    });
+    if let Some(mode) = handoff {
+        return match handoff_frame(&args, mode) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("catnip-preview: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.screenshot.is_none() && !args.check {
         #[cfg(feature = "window")]
         return match window::run(args) {
@@ -210,6 +262,48 @@ fn main() -> ExitCode {
         }
     }
     if args.check && !preview.problems.is_empty() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// The handoff frame, as Catnip leaves it: a PNG with `--screenshot`,
+/// the variable with `--variable`.
+fn handoff_frame(args: &Args, mode: catnip_core::handoff::Mode) -> Result<(), String> {
+    use catnip_core::handoff::Bgrt;
+    let request = args.request();
+    let loaded = catnip_ui::theme::load(request.theme, request.overrides, &args.files);
+    for problem in &loaded.problems {
+        eprintln!("  {problem}");
+    }
+    let image = match &args.bgrt {
+        Some(path) => Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
+        None => None,
+    };
+    let (x, y) = args.bgrt_at.unwrap_or_default();
+    let table = Bgrt { displayed: args.bgrt_at.is_some(), turned: false, image_type: 0, address: 0, x, y };
+    let inputs = catnip_ui::handoff::Inputs {
+        mode,
+        theme: &loaded.theme,
+        scale_permille: catnip_ui::theme::scale_permille(request.scale, args.size.1),
+        files: &args.files,
+        bgrt: image.as_deref().map(|image| (table, image)),
+        firmware_mode: Some(args.firmware_size.unwrap_or(args.size)),
+        screen: args.size,
+    };
+    let decided = catnip_ui::handoff::decide(&inputs);
+    for note in &decided.notes {
+        eprintln!("handoff: {note}");
+    }
+    let mut canvas = catnip_ui::Canvas::new(args.size.0, args.size.1).ok_or("the screen is too large")?;
+    catnip_ui::handoff::paint(&mut canvas, &decided.frame, decided.picture.as_ref());
+    if let Some(path) = &args.screenshot {
+        let png = encode_png(&canvas)?;
+        std::fs::write(path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("wrote {}", path.display());
+    }
+    if let Some(path) = &args.variable {
+        std::fs::write(path, decided.frame.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("wrote {}", path.display());
+    }
+    Ok(())
 }
 
 /// The theme's name and problems, on stderr.

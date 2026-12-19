@@ -136,6 +136,8 @@ pub struct Display {
     pub resolution: Resolution,
     pub scale: Scale,
     pub animations: bool,
+    /// What the last frame before the OS is (DESIGN.md, Handoff).
+    pub handoff: crate::handoff::Mode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -535,7 +537,7 @@ impl Reader {
 
     fn display(&mut self, t: &Table) -> Display {
         const P: &str = "display";
-        self.check_keys(t, P, &["theme", "resolution", "scale", "animations"]);
+        self.check_keys(t, P, &["theme", "resolution", "scale", "animations", "handoff"]);
         let mut display = Display::default();
         if let Some((theme, pos)) = self.string(t, P, "theme") {
             if theme.is_empty() || theme.contains(['/', '\\']) {
@@ -571,6 +573,7 @@ impl Reader {
             }
         }
         self.bool(t, P, "animations", &mut display.animations);
+        self.choice(t, P, "handoff", crate::handoff::Mode::NAMES, &mut display.handoff);
         display
     }
 
@@ -1168,6 +1171,8 @@ volume = "auto"
         assert_eq!(config.display.resolution, Resolution::Mode { width: 1920, height: 1080 });
         assert_eq!(config.display.scale, Scale::Factor(1.5));
         assert_eq!(load_ok("[display]\nscale = 2").display.scale, Scale::Factor(2.0));
+        assert_eq!(load_ok("").display.handoff, crate::handoff::Mode::Firmware);
+        assert_eq!(load_ok("[display]\nhandoff = \"image\"").display.handoff, crate::handoff::Mode::Image);
         assert_eq!(
             problems("[display]\nresolution = \"big\"\nscale = 12\ntheme = \"../x\""),
             [

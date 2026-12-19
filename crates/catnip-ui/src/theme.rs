@@ -196,6 +196,17 @@ pub struct Background {
     pub overlay: Option<Paint>,
 }
 
+/// `[handoff]`: the frame Catnip leaves for the OS with `display.handoff`
+/// `"color"` or `"image"` (DESIGN.md, Handoff).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HandoffSpec {
+    /// Unset: the background's colour if it is one, else `$bg`.
+    pub color: Option<ColorSpec>,
+    /// A file of the theme's folder, drawn unscaled in the middle. Beside
+    /// it, `logo@2x.png` and the like are taken at those scales.
+    pub image: Option<FileRef>,
+}
+
 /// A loaded theme: every layer of `extends` and the overrides merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
@@ -213,6 +224,7 @@ pub struct Theme {
     /// Folders holding `<name>.png` icons, the theme's own first, then its
     /// parents' (DESIGN.md, Icons).
     pub icon_dirs: Vec<String>,
+    pub handoff: HandoffSpec,
 }
 
 impl Theme {

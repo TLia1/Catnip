@@ -146,6 +146,7 @@ fn empty() -> Theme {
         fonts: Vec::new(),
         widgets: Vec::new(),
         icon_dirs: Vec::new(),
+        handoff: crate::theme::HandoffSpec::default(),
     }
 }
 

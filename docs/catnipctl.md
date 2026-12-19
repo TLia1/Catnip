@@ -15,6 +15,7 @@ Commands that look at the ESP find it among `/efi`, `/boot` and `/boot/efi`, or 
 | [`snapshots`](#snapshots) | Sync, capture, list or clean up the snapshots Catnip boots |
 | [`rollback`](#rollback) | Make a snapshot the system again |
 | [`password`](#password) | Hash a password for the editor's lockdown |
+| [`handoff`](#handoff) | The frame Catnip leaves for the OS, and its pictures |
 
 ## `install` and `update`
 
@@ -114,3 +115,25 @@ password = "$pbkdf2-sha256$600000$…"
 ```
 
 The hash is PBKDF2-HMAC-SHA256 with 16 random bytes of salt, in passlib's format; the password is written nowhere. `--stdin` reads it from the first line of standard input, once, for scripts. `--iterations` sets the work factor (default 600 000, at least 1 000): more is slower to guess, and slower to check at the menu. It warns about characters a firmware keyboard may not be able to type. See [locking the editor](secure-boot.md#locking-the-editor).
+
+## `handoff`
+
+```bash
+catnipctl handoff [--esp DIR]
+```
+
+Prints, as TOML, the frame the next boot leaves on the screen when it starts the OS ([`display.handoff`](configuration.md#display)): `display.handoff`, the theme, the colour, `display.scale` when it is fixed, and for `"image"` each file of the theme's [handoff picture](themes.md#handoff), one for each scale, with its size and SHA-256. A file Catnip would refuse is a comment, with the reason. Then, as `[last_boot]`, what Catnip wrote into `CatnipHandoff` at the last boot, if it can be read.
+
+```toml
+handoff = "image"
+theme = "mine"
+color = "#1e1e2e"
+
+[[picture]]
+scale = 1
+file = "/efi/EFI/catnip/themes/mine/logo.png"
+size = [160, 160]
+sha256 = "79658ff4…"
+```
+
+A boot splash uses it to put the same pictures into the initramfs: Mlem's `mlem bundle` does.

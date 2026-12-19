@@ -23,7 +23,7 @@ use crate::color::Color;
 use crate::image::Fit;
 use crate::template::Template;
 
-const ROOT_KEYS: &[&str] = &["theme", "palette", "background", "fonts", "widget"];
+const ROOT_KEYS: &[&str] = &["theme", "palette", "background", "fonts", "widget", "handoff"];
 const THEME_KEYS: &[&str] = &["name", "format", "extends", "author", "description", "version", "preview", "license"];
 const COMMON_KEYS: &[&str] = &["type", "anchor", "offset", "size", "max_width", "max_height"];
 const TYPES: &[&str] =
@@ -370,6 +370,9 @@ impl Reader<'_> {
         if let Some(t) = self.table(root, "", "fonts") {
             self.fonts(theme, t);
         }
+        if let Some(t) = self.table(root, "", "handoff") {
+            self.handoff(theme, t);
+        }
         if let Some(value) = root.get("widget") {
             match &value.kind {
                 Kind::Array(array) => {
@@ -466,6 +469,33 @@ impl Reader<'_> {
         }
         if let Some(overlay) = self.paint(theme, t, P, "overlay") {
             theme.background.overlay = Some(overlay);
+        }
+    }
+
+    fn handoff(&mut self, theme: &mut Theme, t: &Table) {
+        const P: &str = "handoff";
+        self.check_keys(t, P, &["color", "image"]);
+        if let Some(color) = self.color_key(theme, t, P, "color") {
+            theme.handoff.color = Some(color);
+        }
+        if let Some(value) = t.get("image") {
+            if matches!(&value.kind, Kind::String(s) if s.is_empty()) {
+                theme.handoff.image = None;
+            } else if let Some(file) = self.file(t, P, "image") {
+                match file {
+                    // The OS has to find the same file (`catnipctl handoff`).
+                    FileRef::Builtin(_) => {
+                        let name = self.name(P, "image");
+                        self.error(
+                            value.pos,
+                            format!(
+                                "{name}: a built-in file cannot be shared with the OS; copy it into the theme's folder"
+                            ),
+                        );
+                    }
+                    file => theme.handoff.image = Some(file),
+                }
+            }
         }
     }
 

@@ -96,6 +96,11 @@ pub(super) fn over(top: Color, below: Color) -> Color {
     Color::rgb(c(top.r, below.r), c(top.g, below.g), c(top.b, below.b))
 }
 
+/// A theme's colour, its palette references followed.
+pub(crate) fn colour_of(theme: &Theme, spec: &ColorSpec) -> Color {
+    resolve(theme, spec, 0)
+}
+
 /// A palette reference followed to a colour. The loader refuses loops;
 /// the depth limit is for themes built by hand in code.
 fn resolve(theme: &Theme, spec: &ColorSpec, depth: u32) -> Color {

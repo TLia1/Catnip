@@ -21,6 +21,7 @@ pub mod files;
 pub mod font;
 pub mod geom;
 pub mod gui;
+pub mod handoff;
 pub mod image;
 pub mod layout;
 pub mod psf;
