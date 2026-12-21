@@ -1,6 +1,6 @@
 pkgbase = catnip-git
 	pkgdesc = A UEFI boot manager themed from text files, with snapshot boot and a command-line editor
-	pkgver = 1.0.0.r0.g0000000
+	pkgver = 1.1.0.r0.g0000000
 	pkgrel = 1
 	url = https://github.com/TLia1/Catnip
 	install = catnip.install

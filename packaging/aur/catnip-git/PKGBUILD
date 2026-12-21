@@ -7,7 +7,7 @@
 
 pkgname=catnip-git
 _repo=Catnip
-pkgver=1.0.0.r0.g0000000
+pkgver=1.1.0.r0.g0000000
 pkgrel=1
 pkgdesc='A UEFI boot manager themed from text files, with snapshot boot and a command-line editor'
 arch=('x86_64' 'aarch64')
