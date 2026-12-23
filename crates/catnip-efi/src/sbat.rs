@@ -9,7 +9,7 @@
 //! A distribution that patches Catnip adds its own line at build time:
 //!
 //! ```text
-//! CATNIP_SBAT_VENDOR='catnip.arch,1,Arch Linux,catnip,1.0.0-1,https://archlinux.org/packages/?q=catnip' cargo xtask build --release
+//! CATNIP_SBAT_VENDOR='catnip.arch,1,Arch Linux,catnip-boot,1.0.0-1,https://aur.archlinux.org/packages/catnip-boot' cargo xtask build --release
 //! ```
 
 /// Catnip's SBAT generation (a macro so that `concat!` can use it).

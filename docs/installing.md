@@ -19,7 +19,7 @@ Catnip is two programs: the bootloader, `catnipx64.efi`, which lives on the ESP,
 
 ## On Arch Linux
 
-The package [`catnip-git`](../packaging/aur/catnip-git/PKGBUILD) builds the latest commit on GitHub and installs:
+The package [`catnip-boot-git`](../packaging/aur/catnip-boot-git/PKGBUILD) builds the latest commit on GitHub and installs:
 
 | What | Where |
 | --- | --- |
@@ -36,10 +36,12 @@ git clone https://github.com/TLia1/Catnip.git
 ```
 
 ```bash
-cd Catnip/packaging/aur/catnip-git && makepkg -si
+cd Catnip/packaging/aur/catnip-boot-git && makepkg -si
 ```
 
 The build needs `rustup`; the pinned toolchain and the UEFI targets install themselves.
+
+Up to 1.1.0 the packages were called `catnip` and `catnip-git`. The AUR's `catnip` is another program, so they are now `catnip-boot` and `catnip-boot-git`. When you upgrade from an old one, pacman asks whether to remove it: answer yes. Catnip on the ESP and your configuration stay.
 
 ## Trying it, then making it the boot loader
 
@@ -95,11 +97,11 @@ You can install Catnip while setting up a system from a live ISO, inside `arch-c
 2. Build the package as a normal user (`makepkg` refuses to run as root), then install it as root. `makepkg -si` works too if that user can use `sudo` in the chroot.
 
    ```bash
-   su - youruser -c 'cd Catnip/packaging/aur/catnip-git && makepkg -s'
+   su - youruser -c 'cd Catnip/packaging/aur/catnip-boot-git && makepkg -s'
    ```
 
    ```bash
-   pacman -U /home/youruser/Catnip/packaging/aur/catnip-git/catnip-git-*.pkg.tar.zst
+   pacman -U /home/youruser/Catnip/packaging/aur/catnip-boot-git/catnip-boot-git-*.pkg.tar.zst
    ```
 
    If the ESP is not mounted yet, the package's hook says Catnip is not on any ESP and carries on.

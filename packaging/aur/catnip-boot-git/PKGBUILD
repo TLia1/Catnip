@@ -1,56 +1,64 @@
 # Maintainer: Lia
 #
-# Tagged Catnip releases, built from the release tarball. The binaries the
-# release page publishes are built the same way, reproducibly
-# (`cargo xtask release --check`); SHA256SUMS there lets you compare.
-# Installing the package never touches the ESP: run `sudo catnipctl install`
-# once, and the pacman hook keeps the ESP's copy up to date from then on.
+# Builds the bootloader (catnipx64.efi, or catnipaa64.efi on aarch64) and
+# catnipctl from the latest commit. Installing the package never touches the ESP: run
+# `sudo catnipctl install` once, and the pacman hook keeps the ESP's copy
+# up to date from then on.
 #
-# When tagging: bump pkgver, then `updpkgsums && makepkg --printsrcinfo > .SRCINFO`.
+# The AUR's `catnip` is another program, an audio visualiser, hence the suffix.
 
-pkgname=catnip
+pkgname=catnip-boot-git
 _repo=Catnip
-pkgver=1.1.0
+pkgver=1.1.1.r0.g0000000
 pkgrel=1
 pkgdesc='A UEFI boot manager themed from text files, with snapshot boot and a command-line editor'
 arch=('x86_64' 'aarch64')
 url='https://github.com/TLia1/Catnip'
 license=('GPL-3.0-or-later')
 depends=('gcc-libs' 'glibc' 'e2fsprogs')
-makedepends=('rustup')
+makedepends=('git' 'rustup')
 optdepends=(
   'snapper: boot snapper snapshots from the menu'
   'btrfs-progs: catnipctl rollback'
   'sbctl: sign Catnip with your own Secure Boot keys (catnipctl does it when sbctl has keys)'
 )
-conflicts=('catnip-git')
+provides=("catnip-boot=$pkgver")
+# The versions are for this package's names up to 1.1.0, which have the same files.
+conflicts=('catnip-boot' 'catnip<1.1.1' 'catnip-git<1.1.1')
 install=catnip.install
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+source=("git+$url.git")
 sha256sums=('SKIP')
 # The bootloader is linked for UEFI by rustc alone: makepkg's LTO and debug
 # flags are for ELF binaries.
 options=('!lto' '!debug')
 
+pkgver() {
+  cd "$_repo"
+  local version
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
 prepare() {
-  cd "$_repo-$pkgver"
+  cd "$_repo"
   # rust-toolchain.toml installs the pinned toolchain and the UEFI targets.
   cargo fetch --locked
 }
 
 build() {
-  cd "$_repo-$pkgver"
+  cd "$_repo"
   cargo build --frozen --release -p catnipctl
   # makepkg's RUSTFLAGS are for the host; they must not reach the UEFI build.
   env -u RUSTFLAGS cargo xtask build --release --arch "$CARCH"
 }
 
 check() {
-  cd "$_repo-$pkgver"
+  cd "$_repo"
   cargo test --frozen --release -p catnip-core -p catnipctl
 }
 
 package() {
-  cd "$_repo-$pkgver"
+  cd "$_repo"
   install -Dm0755 target/release/catnipctl -t "$pkgdir/usr/bin"
   local efi=catnipx64.efi
   [[ $CARCH == aarch64 ]] && efi=catnipaa64.efi

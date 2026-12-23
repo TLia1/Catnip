@@ -81,7 +81,7 @@ shim refuses any binary without SBAT metadata. Catnip carries a `.sbat` section:
 
 ```text
 sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md
-catnip,1,Catnip,catnip,1.1.0,https://github.com/TLia1/Catnip
+catnip,1,Catnip,catnip,1.1.1,https://github.com/TLia1/Catnip
 ```
 
 When a security hole is found in Catnip, the release that fixes it raises the generation (the `1` after `catnip,`), and a revocation can then make shim refuse every older build. A distribution that patches Catnip adds its own line at build time with `CATNIP_SBAT_VENDOR` (see `crates/catnip-efi/src/sbat.rs`).

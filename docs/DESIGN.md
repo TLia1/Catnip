@@ -1003,7 +1003,7 @@ Install safety: `install` adds Catnip as an extra NVRAM entry at the end of the 
 
 ### Hooks
 
-- pacman hook on the `catnip` package → `catnipctl update`.
+- pacman hook on the `catnip-boot` package → `catnipctl update`.
 - pacman hooks on kernel and initramfs changes (`packaging/pacman`): `00-catnip-capture.hook` before the transaction → `catnipctl snapshots capture`, so the store holds what snap-pac's pre snapshot will need; `95-catnip-sync.hook` after the initramfs is rebuilt → `catnipctl snapshots sync`.
 - snapper: a plugin (`packaging/snapper/50-catnip`, installed in `/usr/lib/snapper/plugins/`) captures before each snapshot of `/` and starts `catnip-snapshots-sync.service` after a create, delete or rollback; `catnip-snapshots-sync.path` watching `/.snapshots` is the fallback.
 - Timeshift: a copy of the `.path` unit with `PathChanged=` on its snapshot directory.
@@ -1026,7 +1026,7 @@ Install safety: `install` adds Catnip as an extra NVRAM entry at the end of the 
 
 ### Packaging
 
-- First an AUR package `catnip-git`, then tagged `catnip` releases (`packaging/aur/catnip`, from the tag's tarball; the release page carries the reproducible binaries and their checksums). Both build for x86_64 and aarch64.
+- First an AUR package `catnip-boot-git`, then tagged `catnip-boot` releases (`packaging/aur/catnip-boot`, from the tag's tarball; the release page carries the reproducible binaries and their checksums). Both build for x86_64 and aarch64.
 - Files: `/usr/lib/catnip/catnipx64.efi`, `/usr/share/catnip/themes/`, `/usr/bin/catnipctl`, the pacman hooks, the mkinitcpio hook and the dracut module.
 - Packages never touch the ESP; only `catnipctl install` and `update` do.
 

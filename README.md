@@ -16,14 +16,14 @@ A UEFI boot manager for Linux-first machines: themed from text files, snapshot-a
 
 ## Quick start
 
-On Arch Linux, build and install the package [`catnip-git`](packaging/aur/catnip-git/PKGBUILD), which builds the latest commit:
+On Arch Linux, build and install the package [`catnip-boot-git`](packaging/aur/catnip-boot-git/PKGBUILD), which builds the latest commit:
 
 ```bash
 git clone https://github.com/TLia1/Catnip.git
 ```
 
 ```bash
-cd Catnip/packaging/aur/catnip-git && makepkg -si
+cd Catnip/packaging/aur/catnip-boot-git && makepkg -si
 ```
 
 Then try Catnip on the next boot only; your current boot loader stays installed and first:
